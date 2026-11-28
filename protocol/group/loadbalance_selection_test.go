@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	adapterOutbound "github.com/sagernet/sing-box/adapter/outbound"
@@ -88,4 +89,152 @@ func TestLoadBalanceCloseWithoutTicker(t *testing.T) {
 	default:
 		t.Fatal("idle group did not close its loop channel")
 	}
+}
+
+type networkTestOutbound struct {
+	adapter.Outbound
+	tag      string
+	networks []string
+}
+
+func (o *networkTestOutbound) Tag() string       { return o.tag }
+func (o *networkTestOutbound) Network() []string { return o.networks }
+
+func TestLoadBalanceFiltersMembersByNetworkCapability(t *testing.T) {
+	tcpOnly := &networkTestOutbound{tag: "ssh", networks: []string{N.NetworkTCP}}
+	dual := &networkTestOutbound{tag: "direct", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+
+	for _, withHistory := range []bool{true, false} {
+		name := "with_history"
+		if !withHistory {
+			name = "fallback_without_history"
+		}
+		t.Run(name, func(t *testing.T) {
+			history := urltest.NewHistoryStorage()
+			if withHistory {
+				history.StoreURLTestHistory(tcpOnly.Tag(), &adapter.URLTestHistory{Delay: 10})
+				history.StoreURLTestHistory(dual.Tag(), &adapter.URLTestHistory{Delay: 20})
+			}
+			for _, tc := range []struct {
+				name string
+				make func(*LoadBalanceGroup) strategyFn
+			}{
+				{"round-robin", func(g *LoadBalanceGroup) strategyFn { return strategyRoundRobin(g, "") }},
+				{"consistent-hashing", func(g *LoadBalanceGroup) strategyFn { return strategyConsistentHashing(g, "") }},
+				{"sticky-sessions", func(g *LoadBalanceGroup) strategyFn { return strategyStickySessions(g, "") }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					group := &LoadBalanceGroup{
+						history:   history,
+						outbounds: []adapter.Outbound{tcpOnly, dual},
+						ttl:       time.Minute,
+					}
+					group.strategyFn = tc.make(group)
+					for range 4 {
+						chosen := group.Unwrap(&adapter.InboundContext{
+							Network:     N.NetworkUDP,
+							Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+							Destination: M.ParseSocksaddr("example.com:443"),
+						}, true)
+						require.Same(t, dual, chosen)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLoadBalanceStickySessionsPreservesIdentityAcrossReorder(t *testing.T) {
+	a := &preMatchTestOutbound{tag: "A"}
+	b := &preMatchTestOutbound{tag: "B"}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(a.Tag(), &adapter.URLTestHistory{Delay: 10})
+	history.StoreURLTestHistory(b.Tag(), &adapter.URLTestHistory{Delay: 20})
+	group := &LoadBalanceGroup{
+		history:   history,
+		outbounds: []adapter.Outbound{a, b},
+		ttl:       time.Minute,
+	}
+	group.strategyFn = strategyStickySessionsWithIndex(group, func(_ uint64, _ int) int { return 0 })
+	meta := &adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+		Destination: M.ParseSocksaddr("example.com:443"),
+	}
+	require.Same(t, a, group.Unwrap(meta, true))
+	// Reorder [A, B] -> [B, A]; sticky session must remain pinned to A.
+	group.storeOutbounds([]adapter.Outbound{b, a})
+	require.Same(t, a, group.Unwrap(meta, true))
+}
+
+func TestLoadBalanceStickySessionsScansAllMembersForHealthyFallback(t *testing.T) {
+	dead1 := &preMatchTestOutbound{tag: "dead-1"}
+	dead2 := &preMatchTestOutbound{tag: "dead-2"}
+	alive := &preMatchTestOutbound{tag: "alive"}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(alive.Tag(), &adapter.URLTestHistory{Delay: 15})
+	group := &LoadBalanceGroup{
+		history:   history,
+		outbounds: []adapter.Outbound{dead1, dead2, alive},
+		ttl:       time.Minute,
+	}
+	// Force all random probes to land on index 0 (dead1); full-list scan must still pick alive.
+	group.strategyFn = strategyStickySessionsWithIndex(group, func(_ uint64, _ int) int { return 0 })
+	meta := &adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+		Destination: M.ParseSocksaddr("example.com:443"),
+	}
+	require.Same(t, alive, group.Unwrap(meta, true))
+	// Subsequent hit stays cached on alive without needing probes.
+	require.Same(t, alive, group.Unwrap(meta, true))
+}
+
+func TestLoadBalanceStickySessionsIncompatibleNetworkDoesNotOverwriteBinding(t *testing.T) {
+	a := &networkTestOutbound{tag: "A", networks: []string{N.NetworkTCP}}
+	b := &networkTestOutbound{tag: "B", networks: []string{N.NetworkTCP}}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(a.Tag(), &adapter.URLTestHistory{Delay: 10})
+	history.StoreURLTestHistory(b.Tag(), &adapter.URLTestHistory{Delay: 20})
+	group := &LoadBalanceGroup{
+		history:   history,
+		outbounds: []adapter.Outbound{a, b},
+		ttl:       time.Minute,
+	}
+	group.strategyFn = strategyStickySessionsWithIndex(group, func(_ uint64, _ int) int { return 0 })
+	tcpMeta := &adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+		Destination: M.ParseSocksaddr("example.com:443"),
+	}
+	udpMeta := &adapter.InboundContext{
+		Network:     N.NetworkUDP,
+		Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+		Destination: M.ParseSocksaddr("example.com:443"),
+	}
+	require.Same(t, a, group.Unwrap(tcpMeta, true))
+	require.Nil(t, group.Unwrap(udpMeta, true))
+	// UDP rejection must not overwrite the existing TCP sticky binding to A.
+	require.Same(t, a, group.Unwrap(tcpMeta, true))
+}
+
+func TestLoadBalanceStickySessionsUntestedReorderPreservesIdentity(t *testing.T) {
+	a := &preMatchTestOutbound{tag: "A"}
+	b := &preMatchTestOutbound{tag: "B"}
+	group := &LoadBalanceGroup{
+		history:   urltest.NewHistoryStorage(),
+		outbounds: []adapter.Outbound{a, b},
+		ttl:       time.Minute,
+	}
+	group.strategyFn = strategyStickySessionsWithIndex(group, func(_ uint64, _ int) int { return 0 })
+	meta := &adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Source:      M.ParseSocksaddr("192.0.2.1:1000"),
+		Destination: M.ParseSocksaddr("example.com:443"),
+	}
+	first := group.Unwrap(meta, true)
+	require.NotNil(t, first)
+	// Reverse member order with no test history; sticky session must keep first member.
+	group.storeOutbounds([]adapter.Outbound{b, a})
+	require.Same(t, first, group.Unwrap(meta, true))
 }

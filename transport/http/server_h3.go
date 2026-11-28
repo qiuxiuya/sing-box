@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -31,8 +34,8 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
+		listenerCtx := ctx
 		quicConfig := httpclient.NewQUICConfig(options)
-		configureH3Congestion(quicConfig, congestionControl)
 		if quicConfig.MaxIncomingStreams == 0 {
 			quicConfig.MaxIncomingStreams = 1 << 60
 		}
@@ -48,7 +51,7 @@ func init() {
 			Handler:         handler,
 			EnableDatagrams: true,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-				applyH3Congestion(conn, congestionControl, true)
+				applyH3Congestion(listenerCtx, conn, congestionControl, true)
 				ctx = context.WithValue(ctx, h3CongestionContextKey{}, congestionControl)
 				return log.ContextWithNewID(ctx)
 			},
@@ -88,6 +91,19 @@ type datagramStream struct {
 	*http3.Stream
 	datagramsEnabled   bool
 	bypassIPCongestion bool
+	writeAccess        sync.Mutex
+	closed             atomic.Bool
+	closeOnce          sync.Once
+	closeErr           error
+}
+
+func (s *datagramStream) Write(p []byte) (int, error) {
+	s.writeAccess.Lock()
+	defer s.writeAccess.Unlock()
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return s.Stream.Write(p)
 }
 
 func (s *datagramStream) SendDatagram(payload []byte) error { return s.sendDatagram(payload, false) }
@@ -100,6 +116,9 @@ func (s *datagramStream) sendDatagram(payload []byte, bypass bool) error {
 	if !s.datagramsEnabled {
 		return ErrDatagramUnsupported
 	}
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
 	var err error
 	if bypass {
 		err = s.Stream.SendDatagramWithoutCongestionControl(payload)
@@ -109,15 +128,20 @@ func (s *datagramStream) sendDatagram(payload []byte, bypass bool) error {
 	if err == nil {
 		return nil
 	}
-	var tooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &tooLarge) {
+	if tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 		return &DatagramTooLargeError{MaxPayloadSize: int(tooLarge.MaxDatagramPayloadSize) - VarintLen(uint64(s.Stream.StreamID()/4))}
 	}
 	return err
 }
 
 func (s *datagramStream) Close() error {
-	s.Stream.SetWriteDeadline(time.Now())
-	s.Stream.CancelRead(0)
-	return s.Stream.Close()
+	s.closed.Store(true)
+	s.closeOnce.Do(func() {
+		s.Stream.SetWriteDeadline(time.Now())
+		s.writeAccess.Lock()
+		s.Stream.CancelRead(0)
+		s.closeErr = s.Stream.Close()
+		s.writeAccess.Unlock()
+	})
+	return s.closeErr
 }

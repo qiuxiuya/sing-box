@@ -146,7 +146,7 @@ func (i *Inbound) prepareTCPacketConnection(
 	key udpSessionKey,
 ) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 	ctx := log.ContextWithNewID(i.ctx)
-	clientState := i.udpClientTable.loadOrCreate(key)
+	clientState := i.udpClientTable.claimNATState(key)
 	var writer N.PacketWriter
 	if key.Scope == udpSessionScopeLocalCgroup {
 		writer = &cgroupPacketWriter{inbound: i, key: key, clientState: clientState}
@@ -249,31 +249,27 @@ func (w *tcPacketWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []
 		buf.ReleaseMulti(buffers)
 		return os.ErrInvalid
 	}
-	type packetGroup struct {
-		buffers      []*buf.Buffer
-		destinations []M.Socksaddr
-	}
-	groups := make(map[netip.AddrPort]*packetGroup)
+	scratch := acquireUDPPacketGroups()
+	defer releaseUDPPacketGroups(scratch)
 	client := M.SocksaddrFromNetIP(w.key.Source)
 	for index, destination := range destinations {
 		destinationAddress := destination.AddrPort()
-		group := groups[destinationAddress]
-		if group == nil {
+		group, created := scratch.group(destinationAddress)
+		if created {
 			// All packets in this group share one session and destination.
 			// Validate/retain once per batch, never cache across batches.
 			if _, err := w.ensureReplyBinding(destinationAddress); err != nil {
 				buf.ReleaseMulti(buffers)
 				return err
 			}
-			group = &packetGroup{}
-			groups[destinationAddress] = group
 		}
 		group.buffers = append(group.buffers, buffers[index])
 		group.destinations = append(group.destinations, client)
 	}
 	var batchErr error
-	for source, group := range groups {
-		entry, release, err := w.inbound.udpReplySockets.get(source, w.replySocketFactory())
+	for index := range scratch.groups {
+		group := &scratch.groups[index]
+		entry, release, err := w.inbound.udpReplySockets.get(group.source, w.replySocketFactory())
 		if err != nil {
 			w.logReplySocketError(err)
 			buf.ReleaseMulti(group.buffers)
@@ -305,16 +301,43 @@ func (w *tcPacketWriter) replySocketFactory() func(netip.AddrPort) (*net.UDPConn
 
 var _ N.PacketBatchWriter = (*tcPacketWriter)(nil)
 
+type cgroupRedirectBackend interface {
+	LookupOriginal(protocol uint8, listenerDestination netip.AddrPort) (commonEBPF.OriginalDestination, error)
+	DeleteRedirect(protocol uint8, listenerDestination netip.AddrPort) error
+	IsClosed() bool
+}
+
 func (i *Inbound) deleteCgroupUDPRedirects(addresses []netip.Addr) {
 	backend := i.cgroupBackendInstance()
 	if backend == nil {
 		return
 	}
+	i.deleteCgroupUDPRedirectsWith(backend, addresses)
+}
+
+func (i *Inbound) deleteCgroupUDPRedirectsWith(backend cgroupRedirectBackend, addresses []netip.Addr) {
+	if backend == nil || len(addresses) == 0 {
+		return
+	}
+	port := i.listeners.selectedPort()
+	var retainedRecovery bool
 	for _, address := range addresses {
-		destination := netip.AddrPortFrom(address, i.listeners.selectedPort())
+		destination := netip.AddrPortFrom(address, port)
+		_, lookupErr := backend.LookupOriginal(commonEBPF.ProtocolUDP, destination)
+		if errors.Is(lookupErr, unix.ENOENT) {
+			continue
+		}
 		if err := backend.DeleteRedirect(commonEBPF.ProtocolUDP, destination); err != nil && !errors.Is(err, unix.ENOENT) {
 			i.udpWarnings.cleanup.warn(i.logger, "delete cgroup eBPF UDP redirect: ", err)
+			if lookupErr == nil && !backend.IsClosed() {
+				retainedRecovery = true
+			}
+			continue
 		}
+		retainedRecovery = true
+	}
+	if retainedRecovery {
+		i.requestCgroupRecoveryExpirySweep()
 	}
 }
 
@@ -355,9 +378,6 @@ func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (*net.UDPConn, func
 		if err != nil {
 			return err
 		}
-		if selfBypass != nil {
-			return selfBypass.RegisterSocket(rawConn)
-		}
 		return nil
 	})
 	i.tcNamespaceAccess.RLock()
@@ -378,11 +398,18 @@ func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (*net.UDPConn, func
 	}
 	var cleanup func()
 	if selfBypass != nil {
+		rawConn, rawErr := udpConnection.SyscallConn()
+		if rawErr != nil {
+			_ = packetConnection.Close()
+			return nil, nil, rawErr
+		}
+		registration, registerErr := selfBypass.RegisterSocket(rawConn)
+		if registerErr != nil {
+			_ = packetConnection.Close()
+			return nil, nil, E.Cause(registerErr, "register TC eBPF UDP reply socket")
+		}
 		cleanup = func() {
-			rawConn, err := udpConnection.SyscallConn()
-			if err == nil {
-				_ = selfBypass.UnregisterSocket(rawConn)
-			}
+			_ = selfBypass.UnregisterSocket(registration)
 		}
 	}
 	return udpConnection, cleanup, nil

@@ -41,6 +41,7 @@ type Endpoint struct {
 	tunDevice      Device
 	returnDevice   *returnDeviceWrapper
 	device         atomic.Pointer[device.Device]
+	clientBind     atomic.Pointer[ClientBind]
 	allowedIPs     *device.AllowedIPs
 	egressPool     *tun.UDPEgressPool
 	pause          pause.Manager
@@ -200,18 +201,18 @@ func (e *Endpoint) Start(postStart bool) error {
 		bind = standardBind
 	} else {
 		var (
-			isConnect   bool
-			connectAddr netip.AddrPort
+			destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
 			reserved    [3]uint8
 		)
 		if len(e.peers) == 1 {
 			reserved = e.peers[0].reserved
 			if e.peers[0].endpoint.IsValid() {
-				isConnect = true
-				connectAddr = e.peers[0].endpoint
+				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
 			}
 		}
-		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)
+		clientBind := NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
+		e.clientBind.Store(clientBind)
+		bind = clientBind
 	}
 	if isUDPListener || len(e.peers) > 1 {
 		for _, peer := range e.peers {
@@ -323,6 +324,9 @@ func (e *Endpoint) SetIdle(idle bool) {
 			return
 		}
 		e.suspended.Store(true)
+		if clientBind := e.clientBind.Load(); clientBind != nil {
+			_ = clientBind.Close()
+		}
 		wgDevice.Down()
 	} else {
 		e.resumeLocked(wgDevice)
@@ -417,6 +421,9 @@ func (e *Endpoint) notifyPauseUpdated() {
 func (e *Endpoint) Close() error {
 	e.closeOnce.Do(func() {
 		close(e.done)
+		if clientBind := e.clientBind.Load(); clientBind != nil {
+			_ = clientBind.Shutdown()
+		}
 		if e.pauseCallback != nil {
 			e.pause.UnregisterCallback(e.pauseCallback)
 			e.pauseCallback = nil
@@ -429,6 +436,9 @@ func (e *Endpoint) Close() error {
 		defer e.stateAccess.Unlock()
 		wgDevice := e.device.Swap(nil)
 		if wgDevice != nil {
+			if clientBind := e.clientBind.Load(); clientBind != nil {
+				_ = clientBind.Shutdown()
+			}
 			wgDevice.Down()
 			wgDevice.Close()
 		} else if e.tunDevice != nil {
@@ -458,6 +468,9 @@ func (e *Endpoint) BindUpdate() error {
 	if wgDevice == nil {
 		return nil
 	}
+	if clientBind := e.clientBind.Load(); clientBind != nil {
+		_ = clientBind.Close()
+	}
 	return wgDevice.BindUpdate()
 }
 
@@ -479,6 +492,9 @@ func (e *Endpoint) updateNetworkPause() {
 	var err error
 	e.networkPaused = e.isNetworkPaused()
 	if e.networkPaused {
+		if clientBind := e.clientBind.Load(); clientBind != nil {
+			_ = clientBind.Close()
+		}
 		err = wgDevice.Down()
 	} else if !e.suspended.Load() {
 		err = wgDevice.Up()

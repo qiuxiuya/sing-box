@@ -70,6 +70,12 @@ func (*testNode) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, err
 	return nil, errors.New("unsupported")
 }
 
+type testEndpointNode struct {
+	*testNode
+}
+
+func (*testEndpointNode) IsEndpoint() {}
+
 func TestProviderHotUpdateKeepsUnchangedNodesAndConnections(t *testing.T) {
 	ctx := service.ContextWithPtr(context.Background(), urltest.NewHistoryStorage())
 	factory := log.NewNOPFactory()
@@ -159,7 +165,7 @@ func TestProviderEndpointHotUpdate(t *testing.T) {
 	logger := factory.Logger()
 	registry := endpoint.NewRegistry()
 	endpoint.Register[nodeOptions](registry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options nodeOptions) (adapter.Endpoint, error) {
-		return &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}, nil
+		return &testEndpointNode{testNode: &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}}, nil
 	})
 	ep := endpoint.NewManager(registry)
 	out := outbound.NewManager(outbound.NewRegistry(), ep, "")
@@ -175,7 +181,7 @@ func TestProviderEndpointHotUpdate(t *testing.T) {
 	p.UpdateNodes(nil, initial)
 	old, found := ep.Get("p/a")
 	require.True(t, found)
-	require.EqualValues(t, 4, old.(*testNode).starts.Load())
+	require.EqualValues(t, 4, old.(*testEndpointNode).starts.Load())
 	p.UpdateNodes(nil, initial)
 	same, _ := ep.Get("p/a")
 	require.Same(t, old, same)
@@ -187,11 +193,11 @@ func TestProviderEndpointHotUpdate(t *testing.T) {
 	p.UpdateNodes(nil, next)
 	changed, _ := ep.Get("p/a")
 	require.NotSame(t, old, changed)
-	require.EqualValues(t, 1, old.(*testNode).closes.Load())
+	require.EqualValues(t, 1, old.(*testEndpointNode).closes.Load())
 	require.NoError(t, p.Close())
-	require.EqualValues(t, 1, changed.(*testNode).closes.Load())
+	require.EqualValues(t, 1, changed.(*testEndpointNode).closes.Load())
 	require.NoError(t, scope.Close())
-	require.EqualValues(t, 1, changed.(*testNode).closes.Load())
+	require.EqualValues(t, 1, changed.(*testEndpointNode).closes.Load())
 }
 
 func TestProviderOrdersCrossKindDependenciesAndRejectsCycles(t *testing.T) {
@@ -214,7 +220,7 @@ func TestProviderOrdersCrossKindDependenciesAndRejectsCycles(t *testing.T) {
 		return makeNode(tag, opts), nil
 	})
 	endpoint.Register[nodeOptions](epRegistry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, opts nodeOptions) (adapter.Endpoint, error) {
-		return makeNode(tag, opts), nil
+		return &testEndpointNode{testNode: makeNode(tag, opts)}, nil
 	})
 	p := provider.NewAdapter(ctx, nil, out, ep, factory, logger, "p", "inline", option.ProviderHealthCheckOptions{})
 	defer p.Close()
@@ -226,4 +232,127 @@ func TestProviderOrdersCrossKindDependenciesAndRejectsCycles(t *testing.T) {
 	outs[1].Options = opts("p/last")
 	require.ErrorContains(t, p.UpdateNodes(outs, eps), "circular")
 	require.Len(t, order, 3, "cycle rejection must not replace existing nodes")
+}
+
+func TestProviderDoesNotOverwriteStaticOutboundOrEndpoint(t *testing.T) {
+	ctx := service.ContextWithPtr(context.Background(), urltest.NewHistoryStorage())
+	factory := log.NewNOPFactory()
+	logger := factory.Logger()
+	outRegistry, epRegistry := outbound.NewRegistry(), endpoint.NewRegistry()
+	outbound.Register[nodeOptions](outRegistry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options nodeOptions) (adapter.Outbound, error) {
+		return &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}, nil
+	})
+	endpoint.Register[nodeOptions](epRegistry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options nodeOptions) (adapter.Endpoint, error) {
+		return &testEndpointNode{testNode: &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}}, nil
+	})
+	epMgr := endpoint.NewManager(epRegistry)
+	outMgr := outbound.NewManager(outRegistry, epMgr, "")
+	require.NoError(t, outMgr.Create(ctx, nil, logger, "p/static-out", "test", &nodeOptions{Revision: 1}))
+	require.NoError(t, epMgr.Create(ctx, nil, logger, "p/static-ep", "test", &nodeOptions{Revision: 1}))
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, scope.Start("endpoint", epMgr, stage))
+		require.NoError(t, scope.Start("outbound", outMgr, stage))
+	}
+	staticOut, _ := outMgr.Outbound("p/static-out")
+	staticEP, _ := epMgr.Get("p/static-ep")
+
+	p := provider.NewAdapter(ctx, nil, outMgr, epMgr, factory, logger, "p", "inline", option.ProviderHealthCheckOptions{})
+	require.NoError(t, p.Start())
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+	err := p.UpdateNodes(
+		[]option.Outbound{
+			{Type: "test", Tag: "static-out", Options: &nodeOptions{Revision: 2}},
+			{Type: "test", Tag: "owned", Options: &nodeOptions{Revision: 1}},
+		},
+		[]option.Endpoint{
+			{Type: "test", Tag: "static-ep", Options: &nodeOptions{Revision: 2}},
+		},
+	)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "conflicts with existing")
+
+	gotOut, found := outMgr.Outbound("p/static-out")
+	require.True(t, found)
+	require.Same(t, staticOut, gotOut)
+	require.Zero(t, staticOut.(*testNode).closes.Load())
+
+	gotEP, found := epMgr.Get("p/static-ep")
+	require.True(t, found)
+	require.Same(t, staticEP, gotEP)
+	require.Zero(t, staticEP.(*testEndpointNode).closes.Load())
+
+	_, ownedFound := p.Outbound("p/owned")
+	require.True(t, ownedFound)
+	_, conflictOwned := p.Outbound("p/static-out")
+	require.False(t, conflictOwned)
+
+	// Removing everything from provider must leave static objects intact.
+	require.NoError(t, p.UpdateNodes(nil, nil))
+	gotOut, found = outMgr.Outbound("p/static-out")
+	require.True(t, found)
+	require.Same(t, staticOut, gotOut)
+	gotEP, found = epMgr.Get("p/static-ep")
+	require.True(t, found)
+	require.Same(t, staticEP, gotEP)
+}
+
+func TestProviderCrossKindReplacementFailurePreservesOldNode(t *testing.T) {
+	ctx := service.ContextWithPtr(context.Background(), urltest.NewHistoryStorage())
+	factory := log.NewNOPFactory()
+	logger := factory.Logger()
+	outRegistry, epRegistry := outbound.NewRegistry(), endpoint.NewRegistry()
+	outbound.Register[nodeOptions](outRegistry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options nodeOptions) (adapter.Outbound, error) {
+		return &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}, nil
+	})
+	endpoint.Register[nodeOptions](epRegistry, "test", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options nodeOptions) (adapter.Endpoint, error) {
+		return &testEndpointNode{testNode: &testNode{Adapter: outbound.NewAdapter("test", tag, []string{"tcp"}, nil), options: options}}, nil
+	})
+	epMgr := endpoint.NewManager(epRegistry)
+	outMgr := outbound.NewManager(outRegistry, epMgr, "")
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, scope.Start("endpoint", epMgr, stage))
+		require.NoError(t, scope.Start("outbound", outMgr, stage))
+	}
+	p := provider.NewAdapter(ctx, nil, outMgr, epMgr, factory, logger, "p", "inline", option.ProviderHealthCheckOptions{})
+	require.NoError(t, p.Start())
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+	// Start as outbound.
+	require.NoError(t, p.UpdateNodes([]option.Outbound{{Type: "test", Tag: "node", Options: &nodeOptions{Revision: 1}}}, nil))
+	oldOut, found := outMgr.Outbound("p/node")
+	require.True(t, found)
+
+	// Switch outbound -> failing endpoint: old outbound must stay active and unclosed.
+	err := p.UpdateNodes(nil, []option.Endpoint{{Type: "test", Tag: "node", Options: &nodeOptions{Revision: 2, Fail: true}}})
+	require.Error(t, err)
+	retainedOut, found := outMgr.Outbound("p/node")
+	require.True(t, found)
+	require.Same(t, oldOut, retainedOut)
+	require.Zero(t, oldOut.(*testNode).closes.Load())
+	require.Len(t, p.Outbounds(), 1)
+	require.Same(t, oldOut, p.Outbounds()[0])
+
+	// Switch outbound -> healthy endpoint: new endpoint published, old outbound closed.
+	require.NoError(t, p.UpdateNodes(nil, []option.Endpoint{{Type: "test", Tag: "node", Options: &nodeOptions{Revision: 3}}}))
+	newEP, found := epMgr.Get("p/node")
+	require.True(t, found)
+	require.EqualValues(t, 1, oldOut.(*testNode).closes.Load())
+	gotAfterSwitch, found := outMgr.Outbound("p/node")
+	require.True(t, found)
+	require.Same(t, newEP, gotAfterSwitch)
+
+	// Switch endpoint -> failing outbound: old endpoint must stay active and unclosed.
+	err = p.UpdateNodes([]option.Outbound{{Type: "test", Tag: "node", Options: &nodeOptions{Revision: 4, Fail: true}}}, nil)
+	require.Error(t, err)
+	retainedEP, found := epMgr.Get("p/node")
+	require.True(t, found)
+	require.Same(t, newEP, retainedEP)
+	require.Zero(t, newEP.(*testEndpointNode).closes.Load())
+	require.Len(t, p.Outbounds(), 1)
+	require.Same(t, newEP, p.Outbounds()[0])
 }

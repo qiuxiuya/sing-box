@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,24 +12,27 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 	"github.com/sagernet/wireguard-go/conn"
+	"github.com/sagernet/wireguard-go/device"
+	wgTun "github.com/sagernet/wireguard-go/tun"
 )
 
 func TestClientBindCloseUnblocksPausedReceive(t *testing.T) {
 	pauseManager := newTestPauseManager()
-	bind := NewClientBind(context.Background(), logger.NOP(), failingDialer{}, true, netip.MustParseAddrPort("127.0.0.1:1"), [3]uint8{})
+	bind := NewClientBind(context.Background(), logger.NOP(), failingDialer{}, M.ParseSocksaddr("127.0.0.1:1"), [3]uint8{})
 	bind.pauseManager = pauseManager
-	_, _, err := bind.Open(0)
+	fns, _, err := bind.Open(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pauseManager.Resume()
 
-	receiveDone := make(chan struct{})
+	receiveErr := make(chan error, 1)
 	go func() {
-		_, _ = bind.receive([][]byte{make([]byte, 2048)}, make([]int, 1), make([]conn.Endpoint, 1))
-		close(receiveDone)
+		_, err := fns[0](make([]byte, 2048), make([]conn.ReceivedPacket, 1))
+		receiveErr <- err
 	}()
 
 	select {
@@ -42,7 +44,10 @@ func TestClientBindCloseUnblocksPausedReceive(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-receiveDone:
+	case err := <-receiveErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed, got %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("receive did not exit after bind close")
 	}
@@ -50,17 +55,17 @@ func TestClientBindCloseUnblocksPausedReceive(t *testing.T) {
 
 func TestClientBindCloseDoesNotWaitForDial(t *testing.T) {
 	dialer := newBlockingDialer()
-	bind := NewClientBind(context.Background(), logger.NOP(), dialer, true, netip.MustParseAddrPort("127.0.0.1:1"), [3]uint8{})
-	_, _, err := bind.Open(0)
+	bind := NewClientBind(context.Background(), logger.NOP(), dialer, M.ParseSocksaddr("127.0.0.1:1"), [3]uint8{})
+	fns, _, err := bind.Open(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dialer.Release()
 
-	receiveDone := make(chan struct{})
+	receiveErr := make(chan error, 1)
 	go func() {
-		_, _ = bind.receive([][]byte{make([]byte, 2048)}, make([]int, 1), make([]conn.Endpoint, 1))
-		close(receiveDone)
+		_, err := fns[0](make([]byte, 2048), make([]conn.ReceivedPacket, 1))
+		receiveErr <- err
 	}()
 
 	select {
@@ -81,19 +86,68 @@ func TestClientBindCloseDoesNotWaitForDial(t *testing.T) {
 
 	dialer.Release()
 	select {
-	case <-receiveDone:
+	case err := <-receiveErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed, got %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("receive did not exit after dial returned")
 	}
 }
 
+func TestClientBindReopenIsolatesStaleGeneration(t *testing.T) {
+	dialer := newBlockingDialer()
+	staleConn := &trackingPacketConn{}
+	dialer.conn = staleConn
+	bind := NewClientBind(context.Background(), logger.NOP(), dialer, M.ParseSocksaddr("127.0.0.1:1"), [3]uint8{})
+	fns1, _, err := bind.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	defer dialer.Release()
+
+	receiveErr := make(chan error, 1)
+	go func() {
+		_, err := fns1[0](make([]byte, 2048), make([]conn.ReceivedPacket, 1))
+		receiveErr <- err
+	}()
+
+	select {
+	case <-dialer.started:
+	case <-time.After(time.Second):
+		t.Fatal("listen did not start")
+	}
+	if err := bind.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	dialer.Release()
+	select {
+	case err := <-receiveErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("stale generation receive expected net.ErrClosed, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stale generation receive did not exit")
+	}
+	if !staleConn.closed.Load() {
+		t.Fatal("stale socket from previous generation was not closed")
+	}
+	if bind.conn.Load() != nil {
+		t.Fatal("stale socket leaked into reopened generation")
+	}
+}
+
 func TestClientBindNetworkWakeSkipsRetryDelay(t *testing.T) {
 	pauseManager := newTestPauseManager()
-	bind := NewClientBind(context.Background(), logger.NOP(), failingDialer{}, true, netip.MustParseAddrPort("127.0.0.1:1"), [3]uint8{})
+	bind := NewClientBind(context.Background(), logger.NOP(), failingDialer{}, M.ParseSocksaddr("127.0.0.1:1"), [3]uint8{})
 	bind.pauseManager = pauseManager
 	waitDone := make(chan bool, 1)
 	go func() {
-		waitDone <- bind.waitAfterFailure()
+		waitDone <- bind.waitAfterFailure(bind.currentDone())
 	}()
 
 	select {
@@ -178,6 +232,141 @@ func TestEndpointCloseUnblocksNetworkWait(t *testing.T) {
 	}
 }
 
+func TestClientBindSendDoesNotBlockWhenPaused(t *testing.T) {
+	pauseManager := newTestPauseManager()
+	bind := NewClientBind(context.Background(), logger.NOP(), failingDialer{}, M.ParseSocksaddr("127.0.0.1:1"), [3]uint8{})
+	bind.pauseManager = pauseManager
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	defer pauseManager.Resume()
+
+	ep, err := bind.ParseEndpoint("127.0.0.1:51820")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- bind.Send([][]byte{make([]byte, 32)}, ep, 0)
+	}()
+
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatal("expected send error from failing dialer")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Send blocked while network was paused")
+	}
+}
+
+func TestEndpointCloseDoesNotDeadlockDuringClientBindSend(t *testing.T) {
+	ctx := pause.WithDefaultManager(context.Background())
+	pauseManager := service.FromContext[pause.Manager](ctx)
+	dialer := newContextBlockingDialer()
+	bind := NewClientBind(ctx, logger.NOP(), dialer, M.ParseSocksaddr("127.0.0.1:51820"), [3]uint8{})
+	tunDevice := &testEndpointDevice{
+		done:   make(chan struct{}),
+		events: make(chan wgTun.Event),
+	}
+	wgDevice := device.NewDevice(ctx, tunDevice, bind, &device.Logger{
+		Verbosef: func(string, ...any) {},
+		Errorf:   t.Logf,
+	}, 1)
+	endpoint := &Endpoint{
+		options:      EndpointOptions{Context: ctx, Logger: logger.NOP()},
+		pause:        pauseManager,
+		pauseUpdated: make(chan struct{}),
+		done:         make(chan struct{}),
+		returnDevice: &returnDeviceWrapper{},
+	}
+	endpoint.clientBind.Store(bind)
+	endpoint.device.Store(wgDevice)
+	endpoint.pauseCallback = pauseManager.RegisterCallback(endpoint.onPauseUpdated)
+	if err := wgDevice.IpcSet("private_key=77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a\n" +
+		"public_key=de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f\n" +
+		"endpoint=127.0.0.1:51820\n" +
+		"allowed_ip=10.0.0.0/24\n" +
+		"persistent_keepalive_interval=1\n"); err != nil {
+		t.Fatal(err)
+	}
+	upDone := make(chan error, 1)
+	go func() {
+		upDone <- endpoint.startDevice()
+	}()
+
+	// Wait until Send/receive triggers ListenPacket and blocks on bindCtx.
+	select {
+	case <-dialer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenPacket did not start")
+	}
+
+	// Pause network so ClientBind would previously wait inside Send while holding device.net RLock.
+	pauseManager.NetworkPause()
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- endpoint.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Endpoint.Close deadlocked while ClientBind.Send was active")
+	}
+	select {
+	case <-upDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("startDevice did not return after Endpoint.Close")
+	}
+}
+
+func TestClientBindShutdownPreventsSubsequentOpen(t *testing.T) {
+	ctx := context.Background()
+	dialer := newContextBlockingDialer()
+	bind := NewClientBind(ctx, logger.NOP(), dialer, M.ParseSocksaddr("127.0.0.1:51820"), [3]uint8{})
+	if err := bind.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bind.Open(0); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed after Shutdown, got %v", err)
+	}
+	ep, err := bind.ParseEndpoint("127.0.0.1:51820")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = bind.Send([][]byte{make([]byte, 32)}, ep, 0); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed from Send after Shutdown, got %v", err)
+	}
+}
+
+type contextBlockingDialer struct {
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+func newContextBlockingDialer() *contextBlockingDialer {
+	return &contextBlockingDialer{
+		started: make(chan struct{}),
+	}
+}
+
+func (d *contextBlockingDialer) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	d.startOnce.Do(func() { close(d.started) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (d *contextBlockingDialer) ListenPacket(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	d.startOnce.Do(func() { close(d.started) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 type failingDialer struct{}
 
 func (failingDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
@@ -193,7 +382,23 @@ type blockingDialer struct {
 	release     chan struct{}
 	startOnce   sync.Once
 	releaseOnce sync.Once
+	conn        net.PacketConn
 }
+
+type trackingPacketConn struct {
+	closed atomic.Bool
+}
+
+func (*trackingPacketConn) ReadFrom([]byte) (int, net.Addr, error)    { return 0, nil, net.ErrClosed }
+func (*trackingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *trackingPacketConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+func (*trackingPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (*trackingPacketConn) SetDeadline(time.Time) error      { return nil }
+func (*trackingPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (*trackingPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 type endpointPauseManager struct {
 	access      sync.Mutex
@@ -270,13 +475,16 @@ func newBlockingDialer() *blockingDialer {
 }
 
 func (d *blockingDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
-	d.startOnce.Do(func() { close(d.started) })
-	<-d.release
-	return nil, context.Canceled
+	return nil, errors.New("dial failed")
 }
 
 func (d *blockingDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
-	return nil, errors.New("listen failed")
+	d.startOnce.Do(func() { close(d.started) })
+	<-d.release
+	if d.conn != nil {
+		return d.conn, nil
+	}
+	return nil, context.Canceled
 }
 
 func (d *blockingDialer) Release() {
@@ -313,7 +521,11 @@ func (m *testPauseManager) IsDevicePaused() bool {
 }
 
 func (m *testPauseManager) IsNetworkPaused() bool {
-	return m.paused.Load()
+	paused := m.paused.Load()
+	if paused {
+		m.waitingOnce.Do(func() { close(m.waiting) })
+	}
+	return paused
 }
 
 func (m *testPauseManager) IsPaused() bool {

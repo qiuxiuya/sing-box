@@ -3,6 +3,7 @@ package dns
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 
@@ -120,4 +121,126 @@ func responseWithTTL(ttl uint32) *mDNS.Msg {
 		},
 		A: net.IPv4(192, 0, 2, 1),
 	}}}
+}
+
+type stubPersistentDNSCache struct {
+	adapter.DNSCacheStore
+	raw      []byte
+	expireAt time.Time
+	present  bool
+	deleted  bool
+}
+
+func (s *stubPersistentDNSCache) LoadDNSCache(string, string, uint16) ([]byte, time.Time, bool) {
+	if !s.present {
+		return nil, time.Time{}, false
+	}
+	return s.raw, s.expireAt, true
+}
+
+func (s *stubPersistentDNSCache) SaveDNSCache(string, string, uint16, []byte, time.Time) error {
+	return nil
+}
+
+func (s *stubPersistentDNSCache) DeleteDNSCache(string, string, uint16, []byte) {
+	s.present = false
+	s.deleted = true
+}
+
+func (s *stubPersistentDNSCache) ClearDNSCache() error { return nil }
+
+func TestLoadPersistentResponseEnforcesMaxCacheTTL(t *testing.T) {
+	packed, err := responseWithTTL(3600).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := dnsCacheKey{
+		Question:     mDNS.Question{Name: "example.com.", Qtype: mDNS.TypeA, Qclass: mDNS.ClassINET},
+		transportTag: "remote",
+	}
+
+	// Lowering max_cache_ttl to 60s must invalidate a previously stored 3600s entry.
+	store := &stubPersistentDNSCache{
+		raw:      packed,
+		expireAt: time.Now().Add(time.Hour),
+		present:  true,
+	}
+	client := NewClient(ClientOptions{
+		MaxCacheTTL: 60,
+		DNSCache:    func() adapter.DNSCacheStore { return store },
+	})
+	client.dnsCache = store
+	resp, _, _ := client.loadResponseWithOptions(key, adapter.DNSQueryOptions{})
+	if resp != nil {
+		t.Fatalf("expected cache miss when persistent TTL exceeds max_cache_ttl, got hit")
+	}
+	if !store.deleted {
+		t.Fatalf("expected oversized persistent entry to be deleted")
+	}
+
+	// Previously stored 3600s entry with only 30s remaining is already ~3570s old and must be invalidated under 60s max_cache_ttl.
+	store = &stubPersistentDNSCache{
+		raw:      packed,
+		expireAt: time.Now().Add(30 * time.Second),
+		present:  true,
+	}
+	client.dnsCache = store
+	resp, _, _ = client.loadResponseWithOptions(key, adapter.DNSQueryOptions{})
+	if resp != nil || !store.deleted {
+		t.Fatalf("expected aged 3600s entry to be invalidated under 60s max_cache_ttl, got resp=%v deleted=%v", resp != nil, store.deleted)
+	}
+
+	// Fresh entries stored within max_cache_ttl remain valid hits.
+	packedShort, err := responseWithTTL(60).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = &stubPersistentDNSCache{
+		raw:      packedShort,
+		expireAt: time.Now().Add(30 * time.Second),
+		present:  true,
+	}
+	client.dnsCache = store
+	resp, ttl, stale := client.loadResponseWithOptions(key, adapter.DNSQueryOptions{})
+	if resp == nil || stale || ttl > 60 {
+		t.Fatalf("expected valid hit within max_cache_ttl, got resp=%v ttl=%d stale=%v", resp != nil, ttl, stale)
+	}
+
+	// disable_expire clamps returned TTL to max_cache_ttl (or rewrite_ttl when set).
+	disableExpireClient := NewClient(ClientOptions{
+		MaxCacheTTL:   60,
+		DisableExpire: true,
+		DNSCache:      func() adapter.DNSCacheStore { return store },
+	})
+	store = &stubPersistentDNSCache{
+		raw:      packed,
+		expireAt: time.Now().Add(time.Hour),
+		present:  true,
+	}
+	disableExpireClient.dnsCache = store
+	resp, _, _ = disableExpireClient.loadResponseWithOptions(key, adapter.DNSQueryOptions{})
+	if resp == nil || computeTimeToLive(resp) != 60 {
+		t.Fatalf("expected disable_expire response TTL clamped to 60, got resp=%v ttl=%d", resp != nil, computeTimeToLive(resp))
+	}
+
+	// Explicit rewrite_ttl higher than max_cache_ttl keeps matching entries valid.
+	rewriteTTL := uint32(300)
+	packedRewrite, err := responseWithTTL(300).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = &stubPersistentDNSCache{
+		raw:      packedRewrite,
+		expireAt: time.Now().Add(200 * time.Second),
+		present:  true,
+	}
+	client.dnsCache = store
+	resp, ttl, stale = client.loadResponseWithOptions(key, adapter.DNSQueryOptions{RewriteTTL: &rewriteTTL})
+	if resp == nil || stale || ttl <= 60 {
+		t.Fatalf("expected rewrite_ttl hit, got resp=%v ttl=%d stale=%v", resp != nil, ttl, stale)
+	}
+	resp, _, _ = disableExpireClient.loadResponseWithOptions(key, adapter.DNSQueryOptions{RewriteTTL: &rewriteTTL})
+	if resp == nil || computeTimeToLive(resp) != 300 {
+		t.Fatalf("expected disable_expire rewrite_ttl=300, got resp=%v ttl=%d", resp != nil, computeTimeToLive(resp))
+	}
 }

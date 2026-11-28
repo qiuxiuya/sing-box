@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
 
@@ -53,7 +54,7 @@ func newOwnerTestRouter(t *testing.T) (*Router, *testOwnerSearcher, adapter.Inbo
 	cache, err := freelru.New[processCacheKey, processCacheEntry](256, maphash.NewHasher[processCacheKey]().Hash32, true)
 	require.NoError(t, err)
 	cache.SetLifetime(200 * time.Millisecond)
-	r := &Router{logger: log.NewNOPFactory().NewLogger("test"), processSearcher: searcher, processCache: cache, processLookupMode: process.LookupOwner}
+	r := &Router{logger: log.NewNOPFactory().NewLogger("test"), needFindProcess: true, processSearcher: searcher, processCache: cache, processLookupMode: process.LookupOwner}
 	return r, searcher, adapter.InboundContext{Network: "udp", Source: M.ParseSocksaddr("127.0.0.1:12345"), Destination: M.ParseSocksaddr("1.1.1.1:53")}
 }
 
@@ -144,4 +145,73 @@ func TestProcessCacheResetDiscardsInFlightResult(t *testing.T) {
 	_, err := r.findProcessInfoCached(context.Background(), metadata.Network, metadata.Source.AddrPort(), metadata.Destination.AddrPort())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, s.ownerCalls.Load())
+}
+
+type dynamicProcessTestRuleSet struct {
+	adapter.RuleSet
+	containsProcess atomic.Bool
+	callbacks       list.List[adapter.RuleSetUpdateCallback]
+}
+
+func (s *dynamicProcessTestRuleSet) Metadata() adapter.RuleSetMetadata {
+	return adapter.RuleSetMetadata{ContainsProcessRule: s.containsProcess.Load()}
+}
+
+func (s *dynamicProcessTestRuleSet) RegisterCallback(callback adapter.RuleSetUpdateCallback) *list.Element[adapter.RuleSetUpdateCallback] {
+	return s.callbacks.PushBack(callback)
+}
+
+func (s *dynamicProcessTestRuleSet) setContainsProcess(v bool) {
+	s.containsProcess.Store(v)
+	for elem := s.callbacks.Front(); elem != nil; elem = elem.Next() {
+		elem.Value(s)
+	}
+}
+
+func TestDynamicRuleSetUpdatesGateProcessLookup(t *testing.T) {
+	r, s, _ := newOwnerTestRouter(t)
+	r.needFindProcess = false
+	rs1 := &dynamicProcessTestRuleSet{}
+	rs2 := &dynamicProcessTestRuleSet{}
+	r.ruleSets = []adapter.RuleSet{rs1, rs2}
+	for _, rs := range r.ruleSets {
+		rs.RegisterCallback(func(adapter.RuleSet) {
+			r.updateRuleSetNeedFindProcess()
+		})
+	}
+	r.updateRuleSetNeedFindProcess()
+	require.False(t, r.NeedFindProcess())
+
+	// No process rule active: lookup is gated off.
+	m0 := adapter.InboundContext{Network: "udp", Source: M.ParseSocksaddr("127.0.0.1:20001"), Destination: M.ParseSocksaddr("1.1.1.1:53")}
+	r.searchProcessInfo(context.Background(), &m0)
+	require.Nil(t, m0.ProcessInfo)
+	require.Zero(t, s.ownerCalls.Load())
+	require.Zero(t, s.fullCalls.Load())
+
+	// Rule-set 1 adds a process rule: owner lookup turns on, paths stay lazy until path matcher runs.
+	rs1.setContainsProcess(true)
+	require.True(t, r.NeedFindProcess())
+	m1 := adapter.InboundContext{Network: "udp", Source: M.ParseSocksaddr("127.0.0.1:20002"), Destination: M.ParseSocksaddr("1.1.1.1:53")}
+	r.searchProcessInfo(context.Background(), &m1)
+	require.EqualValues(t, 1, s.ownerCalls.Load())
+	require.Zero(t, s.fullCalls.Load())
+	require.True(t, R.NewPackageNameItem([]string{"app.one"}).Match(&m1))
+	require.Zero(t, s.fullCalls.Load())
+
+	// Rule-set 2 also adds a process rule; removing rule-set 1's process rule keeps lookup enabled.
+	rs2.setContainsProcess(true)
+	rs1.setContainsProcess(false)
+	require.True(t, r.NeedFindProcess())
+	require.True(t, R.NewProcessPathItem([]string{"/system/bin/netd"}).Match(&m1))
+	require.EqualValues(t, 1, s.fullCalls.Load())
+
+	// Removing the last process rule disables lookup again.
+	rs2.setContainsProcess(false)
+	require.False(t, r.NeedFindProcess())
+	m2 := adapter.InboundContext{Network: "udp", Source: M.ParseSocksaddr("127.0.0.1:20003"), Destination: M.ParseSocksaddr("1.1.1.1:53")}
+	r.searchProcessInfo(context.Background(), &m2)
+	require.Nil(t, m2.ProcessInfo)
+	require.EqualValues(t, 1, s.ownerCalls.Load())
+	require.EqualValues(t, 1, s.fullCalls.Load())
 }

@@ -1,6 +1,7 @@
 package route
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -45,12 +46,9 @@ var defaultPacketSniffers = []sniff.PacketSniffer{
 // Deprecated: use RouteConnectionEx instead.
 func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routeConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	r.RouteConnectionEx(ctx, conn, metadata, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	if err != nil {
-		return err
-	}
 	select {
 	case <-done:
 	case <-r.ctx.Done():
@@ -110,6 +108,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
 	if err != nil {
+		buf.ReleaseMulti(buffers)
 		return err
 	}
 	var selectedOutbound adapter.Outbound
@@ -139,7 +138,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 			}
 			return action.Error(ctx)
 		case *R.RuleActionHijackDNS:
-			for _, buffer := range buffers {
+			for _, buffer := range slices.Backward(buffers) {
 				conn = bufio.NewCachedConn(conn, buffer)
 			}
 			N.CloseOnHandshakeFailure(conn, onClose, r.hijackDNSStream(ctx, conn, metadata))
@@ -154,7 +153,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		buf.ReleaseMulti(buffers)
 		return err
 	}
-	for _, buffer := range buffers {
+	for _, buffer := range slices.Backward(buffers) {
 		conn = bufio.NewCachedConn(conn, buffer)
 	}
 	if selectedRule != nil {
@@ -244,17 +243,9 @@ func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.Clo
 
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routePacketConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	r.RoutePacketConnectionEx(ctx, conn, metadata, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	if err != nil {
-		conn.Close()
-		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
-			r.logger.DebugContext(ctx, "connection closed: ", err)
-		} else {
-			r.logger.ErrorContext(ctx, err)
-		}
-	}
 	select {
 	case <-done:
 	case <-r.ctx.Done():
@@ -297,15 +288,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	// TODO: move to UoT
 	metadata.Network = N.NetworkUDP
 
-	// Currently we don't have deadline usages for UDP connections
-	/*if deadline.NeedAdditionalReadDeadline(conn) {
-		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
-	}*/
 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
 	}
+	if deadline.NeedAdditionalReadDeadline(conn) {
+		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
+	}
 	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
 	if err != nil {
+		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
 	var selectedOutbound adapter.Outbound
@@ -388,9 +379,9 @@ func (r *Router) wrapQUICSniffIdleCache(metadata adapter.InboundContext, onClose
 			destination = metadata.OriginDestination
 		}
 	}
-	sniffHost := metadata.SniffHost
+	result := quicSniffResult{host: metadata.SniffHost, hasECHExtension: metadata.SniffHasECHExtension}
 	return func(err error) {
-		r.refreshQUICSniff(source, destination, sniffHost)
+		r.refreshQUICSniff(source, destination, result)
 		if onClose != nil {
 			onClose(err)
 		}
@@ -621,7 +612,7 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	result.NewTracker = func() tun.FlowTracker {
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
 		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
-		flowTrackers = append(flowTrackers, newFlowLogger(ctx, r.logger, metadataCopy, outbound))
+		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
 		flowInterrupter := newFlowInterrupter(chain)
 		if flowInterrupter != nil {
 			flowTrackers = append(flowTrackers, flowInterrupter)
@@ -680,6 +671,9 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	if flowAction == adapter.PreMatchContinue {
 		return nil, adapter.PreMatchContinue
 	}
+	if flowAction == adapter.PreMatchFlow && metadata.Destination.IsDomain() && !metadata.FakeIP && !metadata.DestOverride {
+		return nil, adapter.PreMatchContinue
+	}
 	return []adapter.Outbound{outbound}, flowAction
 }
 
@@ -720,8 +714,11 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 		domain, loaded := r.dns.LookupReverseMapping(metadata.Destination.Addr)
 		if loaded {
 			metadata.Domain = domain
-			r.logger.DebugContext(ctx, "found reserve mapped domain: ", metadata.Domain)
+			r.logger.DebugContext(ctx, "found reverse mapped domain: ", metadata.Domain)
 		}
+	}
+	if domain := cmp.Or(metadata.Destination.Fqdn, metadata.Domain); domain != "" && r.dns != nil {
+		metadata.ECHPublicName = r.dns.LookupECHPublicName(domain)
 	}
 	if metadata.Destination.IsIPv4() {
 		metadata.IPVersion = 4
@@ -783,12 +780,6 @@ match:
 			applyRouteOptionsOverride(metadata, routeOptions)
 			if routeOptions.NetworkStrategy != nil {
 				metadata.NetworkStrategy = routeOptions.NetworkStrategy
-			}
-			if len(routeOptions.NetworkType) > 0 {
-				metadata.NetworkType = routeOptions.NetworkType
-			}
-			if len(routeOptions.FallbackNetworkType) > 0 {
-				metadata.FallbackNetworkType = routeOptions.FallbackNetworkType
 			}
 			if routeOptions.FallbackDelay != 0 {
 				metadata.FallbackDelay = routeOptions.FallbackDelay

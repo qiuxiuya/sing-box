@@ -84,7 +84,7 @@ func TestHTTPOutboundUDPFastOpen(t *testing.T) {
 func newFastOpenTLSClient(t *testing.T, certPem string, port uint16, version int, password string) *sHTTP.Client {
 	client, err := sHTTP.NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), N.SystemDialer,
 		option.ServerOptions{Server: "127.0.0.1", ServerPort: port},
-		option.OutboundTLSOptions{Enabled: true, ServerName: "example.org", CertificatePath: certPem},
+		option.OutboundTLSOptions{Enabled: true, ServerName: "example.org", CertificatePath: certPem}, nil,
 		sHTTP.ClientOptions{
 			Username:    "sekai",
 			Password:    password,
@@ -176,7 +176,7 @@ func TestHTTPOutboundUDPFastOpenBeforeResponse(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer client.Close()
-	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(testPort)}
+	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: int(testPort)}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
@@ -251,7 +251,7 @@ func TestHTTPOutboundUDPFastOpenHTTP2Fallback(t *testing.T) {
 		}
 	}()
 	client := newFastOpenTLSClient(t, certPem, uint16(listener.Addr().(*net.TCPAddr).Port), 2, "password")
-	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(testPort)}
+	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: int(testPort)}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))

@@ -731,6 +731,10 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 			Obfs.Password = value
 		case "sni":
 			TLSOptions.ServerName = value
+		case "disable_sni":
+			if value == "1" || value == "true" {
+				TLSOptions.DisableSNI = true
+			}
 		case "pinSHA256":
 			TLSOptions.CertificatePinSHA256 = value
 		case "insecure", "skip-cert-verify":

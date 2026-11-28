@@ -220,6 +220,7 @@ func (r *DefaultDNSRule) UnmarshalJSONContext(ctx context.Context, data []byte) 
 	if err != nil {
 		return err
 	}
+	r.RawDefaultDNSRule.ClashMode = NormalizeClashModes(r.RawDefaultDNSRule.ClashMode)
 	err = badjson.UnmarshallExcludedContext(ctx, data, &r.RawDefaultDNSRule, &r.DNSRuleAction)
 	if err != nil {
 		return err
@@ -231,6 +232,7 @@ func (r *DefaultDNSRule) UnmarshalJSONContext(ctx context.Context, data []byte) 
 }
 
 func (r DefaultDNSRule) IsValid() bool {
+	r.ClashMode = NormalizeClashModes(r.ClashMode)
 	var defaultValue DefaultDNSRule
 	defaultValue.Invert = r.Invert
 	return !reflect.DeepEqual(r, defaultValue)

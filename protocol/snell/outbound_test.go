@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	snellprotocol "github.com/sagernet/sing-snell"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -484,6 +485,84 @@ func TestQUICProxyLazyPacketConnCloseDuringInit(t *testing.T) {
 		require.ErrorIs(t, err, net.ErrClosed)
 	case <-time.After(time.Second):
 		t.Fatal("Close did not interrupt Snell packet initialization")
+	}
+}
+
+type readyLazyPacketTestClient struct {
+	lazyPacketTestClient
+	packetConn N.NetPacketConn
+}
+
+func (c *readyLazyPacketTestClient) DialPacketConn(net.Conn) (N.NetPacketConn, error) {
+	return c.packetConn, nil
+}
+
+type echoMemoryPacketConn struct {
+	reads         chan []byte
+	writes        [][]byte
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (c *echoMemoryPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+	data := <-c.reads
+	return copy(p, data), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}, nil
+}
+
+func (c *echoMemoryPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	return len(p), nil
+}
+
+func (c *echoMemoryPacketConn) Close() error                       { return nil }
+func (c *echoMemoryPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (c *echoMemoryPacketConn) SetDeadline(t time.Time) error      { c.readDeadline, c.writeDeadline = t, t; return nil }
+func (c *echoMemoryPacketConn) SetReadDeadline(t time.Time) error  { c.readDeadline = t; return nil }
+func (c *echoMemoryPacketConn) SetWriteDeadline(t time.Time) error { c.writeDeadline = t; return nil }
+
+func TestQUICProxyLazyPacketConnClearDeadlineAfterInit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		newDeadline func() time.Time
+	}{
+		{"clear", func() time.Time { return time.Time{} }},
+		{"extend", func() time.Time { return time.Now().Add(time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := &echoMemoryPacketConn{reads: make(chan []byte, 1)}
+			backing.reads <- []byte("pong")
+			outbound := &Outbound{
+				tcpDialer: &lazyPacketTestDialer{conn: new(captureQUICProxyWritesConn)},
+				client:    &readyLazyPacketTestClient{packetConn: bufio.NewPacketConn(backing)},
+			}
+			packetConn := newQUICProxyLazyPacketConn(context.Background(), outbound, M.Socksaddr{}, M.ParseSocksaddr("127.0.0.1:443"), false)
+			t.Cleanup(func() { packetConn.Close() })
+
+			// Arm a short handshake deadline before first-packet initialization.
+			require.NoError(t, packetConn.SetDeadline(time.Now().Add(40*time.Millisecond)))
+			written, err := packetConn.WriteTo([]byte("hello"), M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, err)
+			require.Equal(t, 5, written)
+
+			// Clear or extend the deadline after init completes, then wait past the old pre-init deadline.
+			require.NoError(t, packetConn.SetDeadline(tc.newDeadline()))
+			time.Sleep(70 * time.Millisecond)
+
+			written, err = packetConn.WriteTo([]byte("world"), M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, err)
+			require.Equal(t, 5, written)
+
+			readBuf := make([]byte, 16)
+			n, _, err := packetConn.ReadFrom(readBuf)
+			require.NoError(t, err)
+			require.Equal(t, "pong", string(readBuf[:n]))
+		})
 	}
 }
 

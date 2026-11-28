@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/resolved"
@@ -71,6 +72,11 @@ func (*resolvedTestNetwork) InterfaceFinder() control.InterfaceFinder {
 	return control.NewDefaultInterfaceFinder()
 }
 func (*resolvedTestNetwork) AutoRedirectOutputMarkFunc() control.Func { return nil }
+
+func (*resolvedTestNetwork) InterfaceMonitor() tun.DefaultInterfaceMonitor {
+	return &resolvedTestMonitor{}
+}
+func (*resolvedTestNetwork) NetworkMonitor() tun.NetworkUpdateMonitor { return nil }
 
 type resolvedTestManager struct {
 	incompatible atomic.Bool
@@ -154,6 +160,63 @@ func resolvedTestWait(t *testing.T, condition func() bool) {
 	}
 }
 
+func TestLocalResolvedFallbackPolicy(t *testing.T) {
+	address := resolvedTestBus(t)
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+	provider, err := dbus.Connect(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	if err := provider.Export(new(resolvedTestManager), "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.RequestName("org.freedesktop.resolve1", dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name      string
+		options   option.LocalDNSServerOptions
+		wantError bool
+	}{
+		{name: "implicit", options: option.LocalDNSServerOptions{ImplicitDefault: true}},
+		{name: "explicit", wantError: true},
+		{name: "prefer_go", options: option.LocalDNSServerOptions{PreferGo: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			destination, calls := fallbackTestServer(t)
+			ctx := service.ContextWith[adapter.NetworkManager](t.Context(), &resolvedTestNetwork{})
+			logger := log.NewNOPFactory().Logger()
+			instance, err := NewTransport(ctx, logger, "local", tt.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport := instance.(*Transport)
+			transport.configSource = &fallbackTestConfig{&systemconfig.Config{Servers: []M.Socksaddr{destination}, Attempts: 1, Timeout: time.Second, SystemdResolved: true}}
+			scope := adapter.NewScope(ctx, logger)
+			defer scope.Close()
+			for _, stage := range adapter.ListStartStages {
+				if err := transport.Start(stage, scope); err != nil {
+					t.Fatal(err)
+				}
+			}
+			query := new(mDNS.Msg).SetQuestion("fallback.example.", mDNS.TypeA)
+			response, err := transport.Exchange(ctx, query)
+			if tt.wantError {
+				var busErr dbus.Error
+				if !errors.As(err, &busErr) || busErr.Name != "org.freedesktop.DBus.Error.UnknownInterface" || calls.Load() != 0 {
+					t.Fatalf("explicit local: error=%v, fallback queries=%d", err, calls.Load())
+				}
+			} else if err != nil || len(response.Answer) != 1 || calls.Load() != 1 {
+				t.Fatalf("lookup: response=%v, error=%v, UDP queries=%d", response, err, calls.Load())
+			}
+			if (transport.resolved == nil) != tt.options.PreferGo {
+				t.Fatalf("resolved initialized=%v, prefer_go=%v", transport.resolved != nil, tt.options.PreferGo)
+			}
+		})
+	}
+}
+
 func TestResolvedFallbackPrivateBusRecovery(t *testing.T) {
 	for _, failure := range []string{"GetAll/global", "GetAll/link", "GetLink/link"} {
 		t.Run(failure, func(t *testing.T) { testResolvedFallbackPrivateBusRecovery(t, failure) })
@@ -192,7 +255,7 @@ func testResolvedFallbackPrivateBusRecovery(t *testing.T, failure string) {
 	if err = finder.Update(); err != nil {
 		t.Fatal(err)
 	}
-	resolver := &DBusResolvedResolver{ctx: ctx, logger: log.NewNOPFactory().Logger(), interfaceFinder: finder, networkManager: &resolvedTestNetworkManager{}, interfaceMonitor: &resolvedTestMonitor{}, systemBus: client}
+	resolver := &DBusResolvedResolver{ctx: ctx, logger: log.NewNOPFactory().Logger(), allowFallback: true, interfaceFinder: finder, networkManager: &resolvedTestNetworkManager{}, interfaceMonitor: &resolvedTestMonitor{}, systemBus: client}
 	if err = resolver.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +361,7 @@ func TestResolvedDiscoveryCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver := &DBusResolvedResolver{ctx: context.Background(), logger: log.NewNOPFactory().Logger(), networkManager: &resolvedTestNetworkManager{}, interfaceMonitor: &resolvedTestMonitor{}, systemBus: client}
+	resolver := &DBusResolvedResolver{allowFallback: true, ctx: context.Background(), logger: log.NewNOPFactory().Logger(), networkManager: &resolvedTestNetworkManager{}, interfaceMonitor: &resolvedTestMonitor{}, systemBus: client}
 	defer resolver.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -21,12 +21,18 @@ func TestLogicalDomainMatchStrategyInheritance(t *testing.T) {
 			childStrategy = option.DomainMatchStrategy(C.DomainMatchStrategySniffHostOnly)
 			domain = "sniff.example"
 		}
-		metadata := adapter.InboundContext{Destination: M.ParseSocksaddr("destination.example:443"), SniffHost: "sniff.example"}
+		metadata := adapter.InboundContext{
+			Destination:          M.ParseSocksaddr("destination.example:443"),
+			Protocol:             C.ProtocolTLS,
+			SniffHost:            "sniff.example",
+			ECHPublicName:        "sniff.example",
+			SniffHasECHExtension: true,
+		}
 		rule, err := NewLogicalRule(context.Background(), logger.NOP(), option.LogicalRule{RawLogicalRule: option.RawLogicalRule{
 			Mode: C.LogicalTypeAnd, DomainMatchStrategy: option.DomainMatchStrategy(C.DomainMatchStrategyFQDNOnly),
 			Rules: []option.Rule{{Type: C.RuleTypeLogical, LogicalOptions: option.LogicalRule{RawLogicalRule: option.RawLogicalRule{
 				Mode: C.LogicalTypeAnd, Rules: []option.Rule{{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultRule{RawDefaultRule: option.RawDefaultRule{
-					Domain: []string{domain}, DomainMatchStrategy: childStrategy,
+					Domain: []string{domain}, DomainMatchStrategy: childStrategy, DomainIsECH: true,
 				}}}},
 			}}}},
 		}})
@@ -36,12 +42,18 @@ func TestLogicalDomainMatchStrategyInheritance(t *testing.T) {
 			Mode: C.LogicalTypeAnd, DomainMatchStrategy: option.DomainMatchStrategy(C.DomainMatchStrategyFQDNOnly),
 			Rules: []option.HeadlessRule{{Type: C.RuleTypeLogical, LogicalOptions: option.LogicalHeadlessRule{
 				Mode: C.LogicalTypeAnd, Rules: []option.HeadlessRule{{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultHeadlessRule{
-					Domain: []string{domain}, DomainMatchStrategy: childStrategy,
+					Domain: []string{domain}, DomainMatchStrategy: childStrategy, DomainIsECH: true,
 				}}},
 			}}},
 		})
 		require.NoError(t, err)
 		metadata.ResetRuleCache()
 		require.True(t, headless.Match(&metadata))
+
+		metadata.SniffHasECHExtension = false
+		metadata.ResetRuleCache()
+		require.False(t, rule.Match(&metadata))
+		metadata.ResetRuleCache()
+		require.False(t, headless.Match(&metadata))
 	}
 }

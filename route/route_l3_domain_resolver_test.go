@@ -200,9 +200,9 @@ func TestPreMatchResolvedFlowKeepsNestedGroupInterruptAndQUICCache(t *testing.T)
 			require.Equal(t, 1, handle.closes)
 			require.Equal(t, 1, outer.interrupts.removals)
 			require.Equal(t, 1, inner.interrupts.removals)
-			host, loaded := router.lookupQUICSniff(metadata.Source, originalDestination)
+			cachedSniff, loaded := router.lookupQUICSniff(metadata.Source, originalDestination)
 			require.True(t, loaded)
-			require.Equal(t, "example.com", host)
+			require.Equal(t, "example.com", cachedSniff.host)
 			_, wrongKey := router.lookupQUICSniff(metadata.Source, M.SocksaddrFrom(result.Destination.Addr(), result.Destination.Port()))
 			require.False(t, wrongKey)
 			outer.interrupts.group.Interrupt(true)
@@ -261,6 +261,10 @@ func (r *testL3DNSRouter) Lookup(_ context.Context, domain string, options adapt
 
 func (r *testL3DNSRouter) LookupReverseMapping(netip.Addr) (string, bool) {
 	return "", false
+}
+
+func (*testL3DNSRouter) LookupECHPublicName(string) string {
+	return ""
 }
 
 type testL3OutboundManager struct {

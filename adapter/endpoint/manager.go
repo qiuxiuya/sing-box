@@ -7,14 +7,16 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 )
 
 var _ adapter.EndpointManager = (*Manager)(nil)
 
 type Manager struct {
-	mutation  sync.Mutex
-	lifecycle *adapter.LifecycleGroup
-	stage     adapter.StartStage
+	mutation         sync.Mutex
+	lifecycle        *adapter.LifecycleGroup
+	stage            adapter.StartStage
+	referenceTracker adapter.DomainResolverReferenceTracker
 
 	registry      adapter.EndpointRegistry
 	access        sync.Mutex
@@ -35,6 +37,7 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.stage = stage
 	if stage == adapter.StartStateInitialize {
 		m.lifecycle = adapter.NewLifecycleGroup(scope)
+		m.referenceTracker = service.FromContext[adapter.DomainResolverReferenceTracker](scope.Context())
 	}
 	m.access.Lock()
 	endpoints := append([]adapter.Endpoint(nil), m.endpoints...)
@@ -122,6 +125,12 @@ func (m *Manager) Replace(ctx context.Context, router adapter.Router, logger log
 	}
 	m.endpointByTag[tag] = node
 	m.access.Unlock()
+	if m.referenceTracker == nil {
+		m.referenceTracker = service.FromContext[adapter.DomainResolverReferenceTracker](ctx)
+	}
+	if m.referenceTracker != nil {
+		m.referenceTracker.UpdateDomainResolvers(tag, true, options)
+	}
 	if old != nil && m.lifecycle != nil {
 		if closeErr := m.lifecycle.Remove(old); closeErr != nil {
 			logger.Error(closeErr, "close replaced endpoint ", tag)
@@ -147,6 +156,9 @@ func (m *Manager) Remove(tag string) error {
 		}
 	}
 	m.access.Unlock()
+	if m.referenceTracker != nil {
+		m.referenceTracker.RemoveDomainResolvers(tag, true)
+	}
 	if m.lifecycle != nil {
 		return m.lifecycle.Remove(old)
 	}

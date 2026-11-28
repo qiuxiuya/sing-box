@@ -98,7 +98,7 @@ func (r *RuleSet) UnmarshalJSON(bytes []byte) error {
 			return E.New("unknown rule-set format: " + r.Format)
 		}
 	} else {
-		r.Format = C.RuleSetFormatSource
+		r.Format = ""
 		r.Path = ""
 	}
 	if r.Type == C.RuleSetTypeRemote && r.Path != "" && r.RemoteOptions.InitialPath != "" {
@@ -278,6 +278,7 @@ type DefaultHeadlessRule struct {
 	DomainSuffix            badoption.Listable[string]                                                  `json:"domain_suffix,omitempty"`
 	DomainKeyword           badoption.Listable[string]                                                  `json:"domain_keyword,omitempty"`
 	DomainRegex             badoption.Listable[string]                                                  `json:"domain_regex,omitempty"`
+	DomainIsECH             bool                                                                        `json:"domain_is_ech,omitzero"`
 	SourceIPCIDR            badoption.Listable[*badoption.Prefixable]                                   `json:"source_ip_cidr,omitempty"`
 	IPCIDR                  badoption.Listable[*badoption.Prefixable]                                   `json:"ip_cidr,omitempty"`
 	SourcePort              badoption.Listable[uint16]                                                  `json:"source_port,omitempty"`

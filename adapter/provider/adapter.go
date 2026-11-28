@@ -173,7 +173,9 @@ func (a *Adapter) UpdateGroups() {
 	}
 	a.callbackAccess.Unlock()
 	for _, callback := range callbacks {
-		callback(a.providerTag)
+		if err := callback(a.providerTag); err != nil {
+			a.logger.Error(E.Cause(err, "update outbound group"))
+		}
 	}
 }
 
@@ -354,26 +356,6 @@ func (a *Adapter) removeUselessEndpoints(newTags []string) {
 			}
 		}
 	}
-}
-
-func (a *Adapter) activeOutboundTags() map[string]bool {
-	a.outboundsAccess.RLock()
-	defer a.outboundsAccess.RUnlock()
-	tags := make(map[string]bool, len(a.outbounds))
-	for _, outbound := range a.outbounds {
-		tags[outbound.Tag()] = true
-	}
-	return tags
-}
-
-func (a *Adapter) activeEndpointTags() map[string]bool {
-	a.outboundsAccess.RLock()
-	defer a.outboundsAccess.RUnlock()
-	tags := make(map[string]bool, len(a.endpoints))
-	for _, endpoint := range a.endpoints {
-		tags[endpoint.Tag()] = true
-	}
-	return tags
 }
 
 func (a *Adapter) removeUseless(newTags []string) {

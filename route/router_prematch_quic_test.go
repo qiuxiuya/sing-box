@@ -26,7 +26,7 @@ func TestPreMatchQUICCacheDomainRule(t *testing.T) {
 		router, metadata := newPreMatchQUICRouter(t, time.Minute)
 		sniffAction := &R.RuleActionSniff{}
 		if cached {
-			router.cacheQUICSniff(metadata.Source, metadata.Destination, "example.com")
+			router.cacheQUICSniff(metadata.Source, metadata.Destination, quicSniffResult{host: "example.com"})
 		} else {
 			// The QUIC parser has its own packet fixtures; exercise the successful
 			// sniff result entering the pre-match cache and rule pipeline here.
@@ -51,9 +51,48 @@ func TestPreMatchQUICCacheDomainRule(t *testing.T) {
 		}
 		result := router.PreMatch(metadata, quicShortPacket())
 		require.Equal(t, adapter.PreMatchDrop, result.Action)
-		host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+		cachedSniff, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
 		require.True(t, loaded)
-		require.Equal(t, "example.com", host)
+		require.Equal(t, "example.com", cachedSniff.host)
+	}
+}
+
+func TestPreMatchQUICCacheDomainIsECHRule(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		router, metadata := newPreMatchQUICRouter(t, time.Minute)
+		metadata.ECHPublicName = "example.com"
+		sniffAction := &R.RuleActionSniff{}
+		if cached {
+			router.cacheQUICSniff(metadata.Source, metadata.Destination, quicSniffResult{host: "example.com", hasECHExtension: true})
+		} else {
+			// The QUIC parser has its own packet fixtures; exercise the successful
+			// sniff result entering the pre-match cache and rule pipeline here.
+			sniffAction.PacketSniffers = []sniff.PacketSniffer{func(_ context.Context, metadata *adapter.InboundContext, _ []byte) error {
+				metadata.Protocol = C.ProtocolQUIC
+				metadata.SniffHost = "example.com"
+				metadata.SniffHasECHExtension = true
+				return nil
+			}}
+		}
+		rejectRule, err := R.NewDefaultRule(context.Background(), logger.NOP(), option.DefaultRule{
+			RawDefaultRule: option.RawDefaultRule{Domain: []string{"example.com"}, DomainIsECH: true},
+			RuleAction: option.RuleAction{
+				Action:        C.RuleActionTypeReject,
+				RejectOptions: option.RejectActionOptions{Method: C.RuleActionRejectMethodDrop},
+			},
+		})
+		require.NoError(t, err)
+		router.rules = []adapter.Rule{
+			&preMatchQUICRule{action: sniffAction},
+			rejectRule,
+			&preMatchQUICRule{action: &R.RuleActionBypass{}},
+		}
+		result := router.PreMatch(metadata, quicShortPacket())
+		require.Equal(t, adapter.PreMatchDrop, result.Action)
+		cachedSniff, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+		require.True(t, loaded)
+		require.Equal(t, "example.com", cachedSniff.host)
+		require.True(t, cachedSniff.hasECHExtension)
 	}
 }
 
@@ -71,7 +110,7 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			router, metadata := newPreMatchQUICRouter(t, 30*time.Millisecond)
-			router.cacheQUICSniff(metadata.Source, metadata.Destination, "example.com")
+			router.cacheQUICSniff(metadata.Source, metadata.Destination, quicSniffResult{host: "example.com"})
 			group := &preMatchQUICGroup{
 				quicCloseGroup: &quicCloseGroup{group: interrupt.NewGroup()},
 				selected:       &preMatchQUICOutbound{},
@@ -92,7 +131,7 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 			tracker.AttachFlow(handle)
 			require.Eventually(t, func() bool { return router.quicSniffCache.Len() == 0 }, time.Second, time.Millisecond)
 			if testCase.newerHost {
-				router.cacheQUICSniff(metadata.Source, metadata.Destination, "new.example")
+				router.cacheQUICSniff(metadata.Source, metadata.Destination, quicSniffResult{host: "new.example"})
 			}
 			if testCase.closedCache {
 				router.quicSniffCache.Close()
@@ -105,12 +144,12 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 			}
 			require.Equal(t, 1, group.removals)
 			group.group.Interrupt(true)
-			host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+			cachedSniff, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
 			require.Equal(t, !testCase.closedCache, loaded)
 			if testCase.newerHost {
-				require.Equal(t, "new.example", host)
+				require.Equal(t, "new.example", cachedSniff.host)
 			} else if loaded {
-				require.Equal(t, "example.com", host)
+				require.Equal(t, "example.com", cachedSniff.host)
 			}
 			_, wrongKey := router.lookupQUICSniff(metadata.Source, M.ParseSocksaddr("192.0.2.1:443"))
 			require.False(t, wrongKey)
@@ -128,7 +167,7 @@ func newPreMatchQUICRouter(t *testing.T, lifetime time.Duration) (*Router, adapt
 		ctx:            context.Background(),
 		logger:         logger.NOP(),
 		dnsTransport:   &preMatchQUICDNSManager{},
-		quicSniffCache: expiringmap.New[quicSniffCacheKey, string](lifetime),
+		quicSniffCache: expiringmap.New[quicSniffCacheKey, quicSniffResult](lifetime),
 	}
 	t.Cleanup(router.quicSniffCache.Close)
 	metadata := quicCloseMetadata()

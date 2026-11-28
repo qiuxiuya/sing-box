@@ -74,7 +74,7 @@ func TestResolveLoadBalanceChainAndTrackerSnapshot(t *testing.T) {
 			require.Equal(t, "second", nextChain[2].Tag())
 			require.Equal(t, []string{"first", "balance", "outer"}, snapshot.Chain)
 
-			router := &Router{quicSniffCache: expiringmap.New[quicSniffCacheKey, string](time.Minute)}
+			router := &Router{quicSniffCache: expiringmap.New[quicSniffCacheKey, quicSniffResult](time.Minute)}
 			defer router.quicSniffCache.Close()
 			packet := &quicClosePacketConn{}
 			completions := 0
@@ -83,9 +83,9 @@ func TestResolveLoadBalanceChainAndTrackerSnapshot(t *testing.T) {
 			outer.interrupts.group.Interrupt(true)
 			require.Equal(t, 1, packet.closes)
 			require.Equal(t, 1, completions)
-			host, found := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+			cachedSniff, found := router.lookupQUICSniff(metadata.Source, metadata.Destination)
 			require.True(t, found)
-			require.Equal(t, metadata.SniffHost, host)
+			require.Equal(t, metadata.SniffHost, cachedSniff.host)
 		})
 	}
 }
@@ -137,4 +137,26 @@ func TestResolvedChainNotifiesDialFailure(t *testing.T) {
 	metadata.UDPConnect = true
 	manager.NewPacketConnection(context.Background(), failureDialer{}, &quicClosePacketConn{}, metadata, nil)
 	require.Equal(t, 3, listener.calls)
+}
+
+func TestPreMatchDomainFallbackDoesNotConsumeRoundRobinSlot(t *testing.T) {
+	balance := newRouteLoadBalance(t, group.StrategyRoundRobin)
+	router := &Router{
+		logger:   logger.NOP(),
+		outbound: &testL3OutboundManager{defaultOutbound: balance},
+	}
+	// Domain destination without FakeIP or DestOverride must fall back to L4
+	// without advancing round-robin position during L3 pre-match.
+	for _, expected := range []string{"first", "second", "first", "second"} {
+		metadata := &adapter.InboundContext{
+			Network:     N.NetworkTCP,
+			Source:      M.ParseSocksaddr("192.0.2.1:10000"),
+			Destination: M.ParseSocksaddr("example.com:443"),
+		}
+		pre := router.preMatchFlow(context.Background(), metadata, M.ParseSocksaddr("203.0.113.1:443"), nil, "")
+		require.Equal(t, adapter.PreMatchContinue, pre.Action)
+		chain, err := resolveOutbound(balance, N.NetworkTCP, metadata)
+		require.NoError(t, err)
+		require.Equal(t, expected, chain[len(chain)-1].Tag())
+	}
 }

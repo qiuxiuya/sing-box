@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"maps"
 	"reflect"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -87,52 +88,106 @@ func (a *Adapter) UpdateNodes(outOpts []option.Outbound, epOpts []option.Endpoin
 			return err
 		}
 	}
-	activeOut, activeEP := a.activeOutboundTags(), a.activeEndpointTags()
+	a.outboundsAccess.RLock()
+	activeOut := maps.Clone(a.outboundsByTag)
+	activeEP := maps.Clone(a.endpointsByTag)
+	a.outboundsAccess.RUnlock()
 	outByTag, epByTag := make(map[string]adapter.Outbound), make(map[string]adapter.Outbound)
+	var retainedOutTags, retainedEPTags []string
 	var updateErr error
 	for _, node := range ordered {
 		ctx := adapter.WithContext(a.ctx, &adapter.InboundContext{Outbound: node.tag})
-		if node.outbound != nil {
-			current, exists := a.outbound.Outbound(node.tag)
-			if !exists || !activeOut[node.tag] || !reflect.DeepEqual(*node.outbound, a.appliedOutbounds[node.tag]) {
-				err := a.outbound.Replace(ctx, a.router, a.logFactory.NewLogger("outbound/"+node.kind+"["+node.tag+"]"), node.tag, node.kind, node.options)
-				if err != nil {
-					updateErr = E.Errors(updateErr, E.Cause(err, node.tag))
-					if activeOut[node.tag] {
-						outByTag[node.tag] = current
-					}
+		ownedOut := activeOut[node.tag]
+		ownedEP := activeEP[node.tag]
+		if ownedOut == nil && ownedEP == nil {
+			if _, exists := a.outbound.Outbound(node.tag); exists {
+				updateErr = E.Errors(updateErr, E.New("provider node tag conflicts with existing outbound: ", node.tag))
+				continue
+			}
+			if a.endpoint != nil {
+				if _, exists := a.endpoint.Get(node.tag); exists {
+					updateErr = E.Errors(updateErr, E.New("provider node tag conflicts with existing endpoint: ", node.tag))
 					continue
 				}
-				current, _ = a.outbound.Outbound(node.tag)
-				a.appliedOutbounds[node.tag] = *node.outbound
 			}
+		}
+		if node.outbound != nil {
+			if ownedOut != nil && reflect.DeepEqual(*node.outbound, a.appliedOutbounds[node.tag]) {
+				outByTag[node.tag] = ownedOut
+				continue
+			}
+			err := a.outbound.Replace(ctx, a.router, a.logFactory.NewLogger("outbound/"+node.kind+"["+node.tag+"]"), node.tag, node.kind, node.options)
+			if err != nil {
+				updateErr = E.Errors(updateErr, E.Cause(err, node.tag))
+				if ownedOut != nil {
+					outByTag[node.tag] = ownedOut
+				} else if ownedEP != nil {
+					epByTag[node.tag] = ownedEP
+					retainedEPTags = append(retainedEPTags, node.tag)
+				}
+				continue
+			}
+			if ownedEP != nil {
+				if removeErr := a.endpoint.Remove(node.tag); removeErr != nil {
+					a.logger.Error(removeErr, "close endpoint [", node.tag, "]")
+				}
+			}
+			current, _ := a.outbound.Outbound(node.tag)
+			a.appliedOutbounds[node.tag] = *node.outbound
 			outByTag[node.tag] = current
 		} else {
-			current, exists := a.endpoint.Get(node.tag)
-			if !exists || !activeEP[node.tag] || !reflect.DeepEqual(*node.endpoint, a.appliedEndpoints[node.tag]) {
-				err := a.endpoint.Replace(ctx, a.router, a.logFactory.NewLogger("endpoint/"+node.kind+"["+node.tag+"]"), node.tag, node.kind, node.options)
-				if err != nil {
-					updateErr = E.Errors(updateErr, E.Cause(err, node.tag))
-					if activeEP[node.tag] {
-						epByTag[node.tag] = current
-					}
-					continue
-				}
-				current, _ = a.endpoint.Get(node.tag)
-				a.appliedEndpoints[node.tag] = *node.endpoint
+			if ownedEP != nil && reflect.DeepEqual(*node.endpoint, a.appliedEndpoints[node.tag]) {
+				epByTag[node.tag] = ownedEP
+				continue
 			}
+			err := a.endpoint.Replace(ctx, a.router, a.logFactory.NewLogger("endpoint/"+node.kind+"["+node.tag+"]"), node.tag, node.kind, node.options)
+			if err != nil {
+				updateErr = E.Errors(updateErr, E.Cause(err, node.tag))
+				if ownedEP != nil {
+					epByTag[node.tag] = ownedEP
+				} else if ownedOut != nil {
+					outByTag[node.tag] = ownedOut
+					retainedOutTags = append(retainedOutTags, node.tag)
+				}
+				continue
+			}
+			if ownedOut != nil {
+				if removeErr := a.outbound.Remove(node.tag); removeErr != nil {
+					a.logger.Error(removeErr, "close outbound [", node.tag, "]")
+				}
+			}
+			current, _ := a.endpoint.Get(node.tag)
+			a.appliedEndpoints[node.tag] = *node.endpoint
 			epByTag[node.tag] = current
 		}
 	}
-	a.removeUseless(outTags)
-	a.removeUselessEndpoints(epTags)
+	keepOutTags := make([]string, 0, len(outByTag))
+	for tag := range outByTag {
+		keepOutTags = append(keepOutTags, tag)
+	}
+	keepEPTags := make([]string, 0, len(epByTag))
+	for tag := range epByTag {
+		keepEPTags = append(keepEPTags, tag)
+	}
+	a.removeUseless(keepOutTags)
+	a.removeUselessEndpoints(keepEPTags)
 	var outbounds, endpoints []adapter.Outbound
 	for _, tag := range outTags {
 		if node := outByTag[tag]; node != nil {
 			outbounds = append(outbounds, node)
 		}
 	}
+	for _, tag := range retainedOutTags {
+		if node := outByTag[tag]; node != nil {
+			outbounds = append(outbounds, node)
+		}
+	}
 	for _, tag := range epTags {
+		if node := epByTag[tag]; node != nil {
+			endpoints = append(endpoints, node)
+		}
+	}
+	for _, tag := range retainedEPTags {
 		if node := epByTag[tag]; node != nil {
 			endpoints = append(endpoints, node)
 		}

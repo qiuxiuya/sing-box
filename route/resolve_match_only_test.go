@@ -7,6 +7,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	R "github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 
@@ -31,6 +32,22 @@ func TestResolveMatchOnlyPreservesDialAddresses(t *testing.T) {
 	require.Equal(t, dialAddresses, metadata.DestinationAddresses)
 	require.Equal(t, dns.addresses, metadata.CacheIPs)
 	require.Equal(t, uint8(4), metadata.IPVersion)
+
+	cachePrefix := badoption.Prefixable(netip.MustParsePrefix("10.0.0.0/8"))
+	cacheCIDR, err := R.NewIPCIDRItem(false, []*badoption.Prefixable{&cachePrefix})
+	require.NoError(t, err)
+	require.True(t, cacheCIDR.Match(&metadata))
+
+	dialPrefix := badoption.Prefixable(netip.MustParsePrefix("192.0.2.0/24"))
+	dialCIDR, err := R.NewIPCIDRItem(false, []*badoption.Prefixable{&dialPrefix})
+	require.NoError(t, err)
+	require.True(t, dialCIDR.Match(&metadata))
+
+	otherPrefix := badoption.Prefixable(netip.MustParsePrefix("203.0.113.0/24"))
+	otherCIDR, err := R.NewIPCIDRItem(false, []*badoption.Prefixable{&otherPrefix})
+	require.NoError(t, err)
+	require.False(t, otherCIDR.Match(&metadata))
+
 	dns.addresses = append(dns.addresses, netip.MustParseAddr("2001:db8::1"))
 	require.NoError(t, router.actionResolve(context.Background(), &metadata, &R.RuleActionResolve{MatchOnly: true}))
 	require.Zero(t, metadata.IPVersion)

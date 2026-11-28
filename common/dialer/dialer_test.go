@@ -59,6 +59,7 @@ func TestInnerDNSQueryOptionsExplicitResolver(t *testing.T) {
 		Transport: transport, Strategy: C.DomainStrategyIPv6Only,
 		DisableCache: true, DisableOptimisticCache: true, RewriteTTL: &ttl,
 		Timeout: time.Second, ClientSubnet: netip.Prefix(subnet),
+		DisableReverseMapping: true,
 	}, options)
 	resolver.Server = "missing"
 	_, err = NewInnerDNSQueryOptions(ctx, resolver)

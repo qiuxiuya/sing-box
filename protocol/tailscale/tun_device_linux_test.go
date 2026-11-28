@@ -8,6 +8,7 @@ import (
 
 	singTun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/logger"
+	wgTun "github.com/sagernet/wireguard-go/tun"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -52,23 +53,23 @@ func TestTunDeviceAdapterReadBatch(t *testing.T) {
 }
 
 func assertAdapterReadPackets(t *testing.T, reader interface {
-	Read([][]byte, []int, int) (int, error)
+	Read([]byte, []wgTun.ReadPacket) (int, error)
 }, packets [][]byte,
 ) {
 	t.Helper()
-	const offset = 32
-	buffers := make([][]byte, len(packets))
-	sizes := make([]int, len(packets))
-	for i := range buffers {
-		buffers[i] = bytes.Repeat([]byte{0xa5}, offset+1500)
-	}
-	n, err := reader.Read(buffers, sizes, offset)
+	const mtu = 1500
+	stride := wgTun.ReadPacketSpacing + mtu
+	slab := bytes.Repeat([]byte{0xa5}, len(packets)*stride+wgTun.ReadPacketSpacing)
+	readPackets := make([]wgTun.ReadPacket, len(packets))
+	n, err := reader.Read(slab, readPackets)
 	require.NoError(t, err)
 	require.Equal(t, len(packets), n)
 	for i, packet := range packets {
-		require.Equal(t, len(packet), sizes[i])
-		require.Equal(t, packet, buffers[i][offset:offset+sizes[i]])
-		require.Equal(t, bytes.Repeat([]byte{0xa5}, offset), buffers[i][:offset])
+		expectedOffset := i*stride + wgTun.ReadPacketSpacing
+		require.Equal(t, expectedOffset, readPackets[i].Offset)
+		require.Equal(t, len(packet), readPackets[i].Size)
+		require.Equal(t, packet, slab[readPackets[i].Offset:readPackets[i].Offset+readPackets[i].Size])
+		require.Equal(t, bytes.Repeat([]byte{0xa5}, wgTun.ReadPacketSpacing), slab[i*stride:expectedOffset])
 	}
 }
 

@@ -123,7 +123,7 @@ func FindProcessInfoByPID(processID uint32, userID uint32, packageManager tun.Pa
 	}
 	processPath, err := os.Readlink(filepath.Join(pathProc, strconv.FormatUint(uint64(processID), 10), "exe"))
 	if err == nil {
-		processInfo.ProcessPaths = filterProcessPaths([]string{processPath})
+		processInfo.ProcessPaths = filterProcessPaths([]string{strings.TrimSuffix(processPath, " (deleted)")})
 	}
 	completeProcessInfo(processInfo, packageManager)
 	return processInfo, err
@@ -185,6 +185,7 @@ func buildProcessPaths(ctx context.Context, uid uint32) (map[uint32][]string, er
 			}
 			return nil, err
 		}
+		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		fds, err := os.ReadDir(fdPath)
 		if err != nil {
 			continue

@@ -8,8 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -18,14 +21,24 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+const (
+	handshakePending int32 = iota
+	handshakeSucceeded
+	handshakeFailed
+	handshakeTimedOut
+	handshakeClosed
+)
+
 type tunnelRequest struct {
 	protocol            string
 	url                 *url.URL
 	destination         M.Socksaddr
 	originAuthorization bool
 	// fastOpen returns the tunnel once the request is sent, before the response
-	// arrives. The response is checked on the first read.
-	fastOpen bool
+	// arrives. The response is verified asynchronously under handshakeTimeout
+	// and checked on the first read.
+	fastOpen         bool
+	handshakeTimeout time.Duration
 }
 
 func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (io.ReadWriteCloser, error) {
@@ -49,7 +62,10 @@ func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (
 }
 
 func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Conn, DatagramStream, error) {
-	if c.http3Available() {
+	if request.handshakeTimeout <= 0 {
+		request.handshakeTimeout = c.effectiveHandshakeTimeout()
+	}
+	if c.http3Available() && !c.http3ExtendedConnectUnsupported.Load() {
 		attemptCtx, cancel := c.http3AttemptContext(ctx)
 		stream, err := c.http3.OpenTunnel(attemptCtx, request)
 		err = http3AttemptError(ctx, attemptCtx, err)
@@ -58,21 +74,27 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 			c.clearHTTP3Broken()
 			return nil, stream, nil
 		}
-		if c.disableVersionFallback || !errors.Is(err, ErrHTTP3Unavailable) {
+		if c.disableVersionFallback {
 			return nil, nil, err
 		}
-		c.markHTTP3Broken()
+		if errors.Is(err, errHTTP3ExtendedConnectUnsupported) {
+			c.http3ExtendedConnectUnsupported.Store(true)
+		} else if errors.Is(err, ErrHTTP3Unavailable) {
+			c.markHTTP3Broken()
+		} else {
+			return nil, nil, err
+		}
 	}
 	if !extendedConnectAvailable && c.tlsDialer != nil && c.disableVersionFallback {
 		return nil, nil, errExtendedConnectUnavailable
 	}
 	if extendedConnectAvailable && c.tlsDialer != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
-		clientConn, conn, err := c.acquireHTTP2(ctx)
+		session, conn, err := c.acquireHTTP2(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		if clientConn != nil {
-			streamConn, connectErr := c.openTunnelHTTP2(ctx, clientConn, request)
+		if session != nil {
+			streamConn, connectErr := c.openTunnelHTTP2(ctx, session, request)
 			if connectErr == nil {
 				return streamConn, nil, nil
 			}
@@ -95,7 +117,14 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 }
 
 func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, DatagramStream, error) {
-	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request)
+	timeout := request.handshakeTimeout
+	if timeout <= 0 {
+		timeout = c.effectiveHandshakeTimeout()
+	}
+	handshakeDeadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request, handshakeDeadline)
 	if err != nil {
 		conn.Close()
 		if ctx.Err() != nil {
@@ -106,7 +135,7 @@ func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, req
 	return tunnelConn, nil, nil
 }
 
-func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, error) {
+func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest, handshakeDeadline time.Time) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 	})
@@ -128,7 +157,11 @@ func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tun
 		if !stop() {
 			return nil, ctx.Err()
 		}
-		return newHTTP1EarlyConn(conn, httpRequest, request.protocol), nil
+		remaining := time.Until(handshakeDeadline)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		return newHTTP1EarlyConn(conn, httpRequest, request.protocol, remaining), nil
 	}
 	reader := std_bufio.NewReader(conn)
 	err = readUpgradeResponse(reader, httpRequest, request.protocol)
@@ -165,37 +198,95 @@ func readUpgradeResponse(reader *std_bufio.Reader, request *http.Request, protoc
 }
 
 // http1EarlyConn is returned before the upgrade response arrives.
-// Writes go out immediately; the first read checks the response.
+// Writes go out immediately; the response is verified asynchronously
+// under the handshake timeout and checked on the first read.
 type http1EarlyConn struct {
 	net.Conn
-	reader    *std_bufio.Reader
-	handshake func() error
+	reader         *std_bufio.Reader
+	ready          chan struct{}
+	handshakeErr   error
+	handshakeState atomic.Int32
+	handshakeTimer *time.Timer
+	closeOnce      sync.Once
+	closeErr       error
 }
 
-func newHTTP1EarlyConn(conn net.Conn, request *http.Request, protocol string) *http1EarlyConn {
-	reader := std_bufio.NewReader(conn)
-	return &http1EarlyConn{
+func newHTTP1EarlyConn(conn net.Conn, request *http.Request, protocol string, timeout time.Duration) *http1EarlyConn {
+	earlyConn := &http1EarlyConn{
 		Conn:   conn,
-		reader: reader,
-		handshake: sync.OnceValue(func() error {
-			err := readUpgradeResponse(reader, request, protocol)
-			if err != nil {
-				conn.Close()
-			}
-			return err
-		}),
+		reader: std_bufio.NewReader(conn),
+		ready:  make(chan struct{}),
+	}
+	earlyConn.handshakeTimer = time.AfterFunc(timeout, func() {
+		if earlyConn.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+			_ = earlyConn.closeConn()
+		}
+	})
+	go earlyConn.readResponse(request, protocol)
+	return earlyConn
+}
+
+func (c *http1EarlyConn) closeConn() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+	})
+	return c.closeErr
+}
+
+func (c *http1EarlyConn) readResponse(request *http.Request, protocol string) {
+	defer close(c.ready)
+	err := readUpgradeResponse(c.reader, request, protocol)
+	c.handshakeTimer.Stop()
+	if err != nil {
+		switch c.handshakeState.Load() {
+		case handshakeTimedOut:
+			c.handshakeErr = context.DeadlineExceeded
+		case handshakeClosed:
+			c.handshakeErr = net.ErrClosed
+		default:
+			c.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+			c.handshakeErr = err
+		}
+		_ = c.closeConn()
+		return
+	}
+	if !c.handshakeState.CompareAndSwap(handshakePending, handshakeSucceeded) {
+		if c.handshakeState.Load() == handshakeTimedOut {
+			c.handshakeErr = context.DeadlineExceeded
+		} else {
+			c.handshakeErr = net.ErrClosed
+		}
+		_ = c.closeConn()
 	}
 }
 
 func (c *http1EarlyConn) Read(p []byte) (int, error) {
-	err := c.handshake()
-	if err != nil {
-		return 0, err
+	<-c.ready
+	if c.handshakeErr != nil {
+		return 0, c.handshakeErr
 	}
 	return c.reader.Read(p)
 }
 
-func (c *Client) openTunnelHTTP2(ctx context.Context, clientConn *http2ClientConn, request tunnelRequest) (net.Conn, error) {
+func (c *http1EarlyConn) Close() error {
+	c.handshakeState.CompareAndSwap(handshakePending, handshakeClosed)
+	c.handshakeTimer.Stop()
+	return c.closeConn()
+}
+
+func (c *http1EarlyConn) SetDeadline(time.Time) error {
+	return os.ErrInvalid
+}
+
+func (c *http1EarlyConn) SetReadDeadline(time.Time) error {
+	return os.ErrInvalid
+}
+
+func (c *http1EarlyConn) NeedAdditionalReadDeadline() bool {
+	return true
+}
+
+func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, request tunnelRequest) (net.Conn, error) {
 	requestURL := *request.url
 	requestURL.Scheme = "https"
 	requestURL.Host = c.authority()
@@ -212,9 +303,9 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, clientConn *http2ClientCon
 		err        error
 	)
 	if request.fastOpen {
-		streamConn, err = c.roundTripHTTP2FastOpen(ctx, clientConn, httpRequest, request.destination)
+		streamConn, err = c.roundTripHTTP2FastOpen(ctx, session, httpRequest, request.destination, request.handshakeTimeout)
 	} else {
-		streamConn, err = c.roundTripHTTP2(ctx, clientConn, httpRequest, request.destination)
+		streamConn, err = c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
 	}
 	if err != nil {
 		return nil, err

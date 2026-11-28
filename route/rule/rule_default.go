@@ -112,6 +112,11 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
+	if options.DomainIsECH {
+		item := domainIsECHItem{}
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
 	if len(options.Domain) > 0 || len(options.DomainSuffix) > 0 {
 		item, err := NewDomainItem(options.Domain, options.DomainSuffix, rule.domainMatchStrategy)
 		if err != nil {
@@ -235,8 +240,8 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
-	if len(options.ClashMode) > 0 {
-		item := NewClashModeItem(ctx, options.ClashMode)
+	if clashModes := option.NormalizeClashModes(options.ClashMode); len(clashModes) > 0 {
+		item := NewClashModeItem(ctx, clashModes)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}

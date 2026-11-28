@@ -23,7 +23,9 @@ func (t *initializeTestTransport) Start(stage adapter.StartStage, _ *adapter.Sco
 func TestImplicitDefaultDNSReceivesInitialize(t *testing.T) {
 	transport := new(initializeTestTransport)
 	manager := NewTransportManager(nil, nil, "")
-	manager.Initialize(func() (adapter.DNSTransport, error) { return transport, nil })
+	if err := manager.Initialize(func() (adapter.DNSTransport, error) { return transport, nil }); err != nil {
+		t.Fatal(err)
+	}
 	scope := adapter.NewScope(t.Context(), log.NewNOPFactory().Logger())
 	t.Cleanup(func() { _ = scope.Close() })
 	for _, stage := range adapter.ListStartStages {

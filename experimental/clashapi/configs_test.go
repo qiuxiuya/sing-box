@@ -114,4 +114,16 @@ func TestReloadConfigs(t *testing.T) {
 		require.Equal(t, 1, checker.checked)
 		require.Zero(t, router.reloaded)
 	})
+
+	t.Run("body too large", func(t *testing.T) {
+		t.Parallel()
+		checker := &testConfigChecker{}
+		handler, router := newTestServer(checker)
+		oversized := `{"payload":"` + strings.Repeat("a", maxReloadRequestBodyBytes) + `"}`
+		response := put(handler, oversized)
+		require.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
+		require.NotEmpty(t, errorMessage(t, response))
+		require.Zero(t, checker.checked)
+		require.Zero(t, router.reloaded)
+	})
 }
