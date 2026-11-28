@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,8 +49,8 @@ import (
 	tailscaleroot "github.com/sagernet/tailscale"
 	_ "github.com/sagernet/tailscale/feature/relayserver"
 	"github.com/sagernet/tailscale/ipn"
-	"github.com/sagernet/tailscale/ipn/ipnlocal"
 	tsDNS "github.com/sagernet/tailscale/net/dns"
+	nDNSResolver "github.com/sagernet/tailscale/net/dns/resolver"
 	"github.com/sagernet/tailscale/net/netmon"
 	"github.com/sagernet/tailscale/net/netns"
 	"github.com/sagernet/tailscale/net/tsaddr"
@@ -69,6 +70,8 @@ var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.FlowOutboundDomainResolver  = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
+	_ adapter.Referrer                    = (*Endpoint)(nil)
+	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 	_ tun.Port                            = (*Endpoint)(nil)
 )
@@ -90,21 +93,19 @@ type Endpoint struct {
 	dnsRouter         adapter.DNSRouter
 	network           adapter.NetworkManager
 	platformInterface adapter.PlatformInterface
+	detour            string
 	server            *tsnet.Server
 	stack             *stack.Stack
-	icmpForwarder     *tun.ICMPForwarder
 	returnAccess      sync.Mutex
 	returnPath        tun.Return
 	wgEngine          wgengine.ExportedUserspaceEngine
 	onReconfigHook    wgengine.ReconfigListener
 	sshReconfigHook   wgengine.ReconfigListener
 
-	cfg           *wgcfg.Config
-	routerCfg     *router.Config
-	dnsCfg        *tsDNS.Config
-	routeDomains  common.TypedValue[map[string]bool]
-	routeSuffixes common.TypedValue[[]string]
-	searchDomains atomic.Bool
+	cfg       *wgcfg.Config
+	routerCfg *router.Config
+	dnsCfg    *tsDNS.Config
+	domains   atomic.Pointer[tailnetDomains]
 
 	acceptRoutes               bool
 	exitNode                   string
@@ -121,18 +122,14 @@ type Endpoint struct {
 	sshServerInstance *tailssh.Server
 	sshServerOptions  *option.TailscaleSSHServerOptions
 	taildrop          *taildropManager
-	localBackend      *ipnlocal.LocalBackend
 
 	systemInterface     bool
 	systemInterfaceName string
 	systemInterfaceGSO  bool
 	systemInterfaceMTU  uint32
 	keyAuth             bool
-	serverStarted       bool
 	started             atomic.Bool
-	systemTun           tun.Tun
 	systemDialer        *dialer.DefaultDialer
-	fallbackTCPCloser   func()
 
 	innerDNSQueryOptions adapter.DNSQueryOptions
 }
@@ -212,6 +209,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		queryOptions:      dialerQueryOptions,
 		network:           service.FromContext[adapter.NetworkManager](ctx),
 		platformInterface: platformInterface,
+		detour:            options.Detour,
 		server: &tsnet.Server{
 			Dir:      stateDirectory,
 			Hostname: hostname,
@@ -266,7 +264,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	return ep, nil
 }
 
-func (t *Endpoint) Start(stage adapter.StartStage) error {
+func (t *Endpoint) References() ([]string, []string) {
+	if t.detour == "" {
+		return nil, nil
+	}
+	return []string{t.detour}, nil
+}
+
+func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
 		mkdirErr := filemanager.MkdirAll(t.ctx, t.server.Dir, 0o700)
@@ -281,37 +286,56 @@ func (t *Endpoint) Start(stage adapter.StartStage) error {
 		}
 		t.server.PeerDNSQueryHandler = (*peerDNSQueryHandler)(t)
 	case adapter.StartStateStart:
-		return t.start()
+		return t.start(scope)
 	case adapter.StartStatePostStart:
-		return t.postStart()
+		return t.postStart(scope)
 	}
 	return nil
 }
 
-func (t *Endpoint) start() error {
+func (t *Endpoint) start(scope *adapter.Scope) error {
 	if t.platformInterface != nil && t.platformInterface.UsePlatformNetworkInterfaces() {
 		err := t.network.UpdateInterfaces()
 		if err != nil {
 			return err
 		}
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return common.Map(t.network.InterfaceFinder().Interfaces(), func(it control.Interface) netmon.Interface {
-				return netmon.Interface{
-					Interface: &net.Interface{
-						Index:        it.Index,
-						MTU:          it.MTU,
-						Name:         it.Name,
-						HardwareAddr: it.HardwareAddr,
-						Flags:        it.Flags,
-					},
-					AltAddrs: common.Map(it.Addresses, func(it netip.Prefix) net.Addr {
-						return &net.IPNet{
-							IP:   it.Addr().AsSlice(),
-							Mask: net.CIDRMask(it.Bits(), it.Addr().BitLen()),
-						}
-					}),
+	}
+	if interfaceMonitor := t.network.InterfaceMonitor(); interfaceMonitor != nil {
+		interfaceFinder := t.network.InterfaceFinder()
+		unregisterNetmon := registerGlobalNetmonHooks(
+			func() ([]netmon.Interface, error) {
+				return common.Map(interfaceFinder.Interfaces(), func(it control.Interface) netmon.Interface {
+					return netmon.Interface{
+						Interface: &net.Interface{
+							Index:        it.Index,
+							MTU:          it.MTU,
+							Name:         it.Name,
+							HardwareAddr: it.HardwareAddr,
+							Flags:        it.Flags,
+						},
+						AltAddrs: common.Map(it.Addresses, func(it netip.Prefix) net.Addr {
+							return &net.IPNet{
+								IP:   it.Addr().AsSlice(),
+								Mask: net.CIDRMask(it.Bits(), it.Addr().BitLen()),
+							}
+						}),
+					}
+				}), nil
+			},
+			func() (netmon.DefaultRouteDetails, error) {
+				defaultInterface := interfaceMonitor.DefaultInterface()
+				if defaultInterface == nil {
+					return netmon.DefaultRouteDetails{}, nil
 				}
-			}), nil
+				return netmon.DefaultRouteDetails{
+					InterfaceName:  defaultInterface.Name,
+					InterfaceIndex: defaultInterface.Index,
+				}, nil
+			},
+		)
+		scope.Add(func() error {
+			unregisterNetmon()
+			return nil
 		})
 	}
 	if t.systemInterface {
@@ -338,14 +362,13 @@ func (t *Endpoint) start() error {
 		if err != nil {
 			return err
 		}
+		scope.Add(systemTun.Close)
 		err = systemTun.Start()
 		if err != nil {
-			_ = systemTun.Close()
 			return err
 		}
 		wgTunDevice, err := newTunDeviceAdapter(systemTun, int(mtu), t.logger)
 		if err != nil {
-			_ = systemTun.Close()
 			return err
 		}
 		systemDialer, err := dialer.NewDefault(t.ctx, option.DialerOptions{
@@ -354,16 +377,18 @@ func (t *Endpoint) start() error {
 			},
 		})
 		if err != nil {
-			_ = systemTun.Close()
 			return err
 		}
-		t.systemTun = systemTun
 		t.systemDialer = systemDialer
 		t.server.Tun = wgTunDevice
 	}
 	selfBypassControl := dialer.AppendEBPFSelfBypass(t.network, nil)
 	if t.network.AutoRedirectOutputMark() != 0 {
-		netns.SetControlFunc(control.Append(t.network.AutoRedirectOutputMarkFunc(), selfBypassControl))
+		unregisterNetns := registerGlobalNetnsHooks(control.Append(t.network.AutoRedirectOutputMarkFunc(), selfBypassControl), nil)
+		scope.Add(func() error {
+			unregisterNetns()
+			return nil
+		})
 	} else if t.platformInterface != nil && t.platformInterface.UsePlatformNetworkInterfaces() {
 		if t.platformInterface.UsePlatformAutoDetectInterfaceControl() {
 			platformControl := func(network, address string, conn syscall.RawConn) error {
@@ -371,7 +396,11 @@ func (t *Endpoint) start() error {
 					return t.platformInterface.AutoDetectInterfaceControl(int(fileDescriptor))
 				})
 			}
-			netns.SetControlFunc(control.Append(platformControl, selfBypassControl))
+			unregisterNetns := registerGlobalNetnsHooks(control.Append(platformControl, selfBypassControl), nil)
+			scope.Add(func() error {
+				unregisterNetns()
+				return nil
+			})
 		} else {
 			// NEPacketTunnelProvider sockets are excluded from tunnel routes by
 			// NECP; the empty override only suppresses tailscale's own
@@ -379,13 +408,20 @@ func (t *Endpoint) start() error {
 			platformControl := func(string, string, syscall.RawConn) error {
 				return nil
 			}
-			netns.SetControlFunc(control.Append(platformControl, selfBypassControl))
+			unregisterNetns := registerGlobalNetnsHooks(control.Append(platformControl, selfBypassControl), nil)
+			scope.Add(func() error {
+				unregisterNetns()
+				return nil
+			})
 		}
 	} else {
 		bindFunc := t.network.AutoDetectInterfaceFunc()
 		if bindFunc != nil || selfBypassControl != nil {
-			netns.SetControlFunc(control.Append(bindFunc, selfBypassControl))
-			netns.SetListenPacketFunc(t.listenPacket)
+			unregisterNetns := registerGlobalNetnsHooks(control.Append(bindFunc, selfBypassControl), t.listenPacket)
+			scope.Add(func() error {
+				unregisterNetns()
+				return nil
+			})
 		}
 	}
 	return nil
@@ -393,16 +429,32 @@ func (t *Endpoint) start() error {
 
 func (t *Endpoint) listenPacket(ctx context.Context, network string, address string) (nettype.PacketConn, error) {
 	listenConfig := net.ListenConfig{
-		Control: dialer.AppendEBPFSelfBypass(t.network, control.Append(t.network.AutoDetectInterfaceFunc(), control.DisableUDPNetReset())),
+		Control: control.Append(t.network.AutoDetectInterfaceFunc(), control.DisableUDPNetReset()),
 	}
 	packetConn, err := listenConfig.ListenPacket(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
 	udpConn := packetConn.(*net.UDPConn)
+	if err = dialer.RegisterEBPFSelfBypassPacketConn(t.network, udpConn); err != nil {
+		_ = udpConn.Close()
+		return nil, err
+	}
+	rawConn, rawConnErr := udpConn.SyscallConn()
+	if rawConnErr != nil {
+		return udpConn, nil
+	}
+	cleanup := dialer.EBPFSelfBypassCleanup(t.network, rawConn)
+	wrapPacketConn := func(conn nettype.PacketConn) nettype.PacketConn {
+		if cleanup == nil {
+			return conn
+		}
+		return &selfBypassPacketConn{PacketConn: conn, cleanup: cleanup}
+	}
 	egressPool := tun.NewUDPEgressPool(tun.UDPEgressPoolOptions{
 		Logger:           t.logger,
 		Network:          network,
+		Control:          dialer.AppendEBPFSelfBypass(t.network, nil),
 		InterfaceFinder:  t.network.InterfaceFinder(),
 		InterfaceMonitor: t.network.InterfaceMonitor(),
 		IsExempt: func() bool {
@@ -411,34 +463,59 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
 	})
 	if !egressPool.SetEgressPort(udpConn.LocalAddr().(*net.UDPAddr).AddrPort().Port()) {
 		egressPool.Close()
-		return udpConn, nil
+		return wrapPacketConn(udpConn), nil
 	}
-	return tun.NewUDPEgressConn(udpConn, egressPool), nil
+	return wrapPacketConn(tun.NewUDPEgressConn(udpConn, egressPool)), nil
 }
 
-func (t *Endpoint) postStart() error {
+func (t *Endpoint) postStart(scope *adapter.Scope) error {
 	err := t.server.Start()
 	if err != nil {
-		if t.systemTun != nil {
-			_ = t.systemTun.Close()
-		}
 		return err
 	}
-	t.serverStarted = true
-	if t.fallbackTCPCloser == nil {
-		t.fallbackTCPCloser = t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
-			return func(conn net.Conn) {
-				ctx := log.ContextWithNewID(t.ctx)
-				source := M.SocksaddrFrom(src.Addr(), src.Port())
-				destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
-				t.NewConnectionEx(ctx, conn, source, destination, nil)
-			}, true
+	scope.Add(t.server.Close)
+	if t.network.InterfaceMonitor() != nil {
+		netMon := t.server.Sys().NetMon.Get()
+		interfaceFinder := t.network.InterfaceFinder()
+		var interfacesAccess sync.Mutex
+		lastInterfaces := interfaceFinder.Interfaces()
+		interfaceUpdateElement := interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
+			interfacesAccess.Lock()
+			changed := !slices.EqualFunc(lastInterfaces, interfaces, control.Interface.Equals)
+			lastInterfaces = interfaces
+			interfacesAccess.Unlock()
+			if changed {
+				netMon.Poll()
+			}
+		})
+		scope.Add(func() error {
+			interfaceFinder.UnregisterInterfaceUpdateCallback(interfaceUpdateElement)
+			return nil
 		})
 	}
+	fallbackTCPCloser := t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
+		return func(conn net.Conn) {
+			ctx := log.ContextWithNewID(t.ctx)
+			source := M.SocksaddrFrom(src.Addr(), src.Port())
+			destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
+			t.NewConnectionEx(ctx, conn, source, destination, nil)
+		}, true
+	})
+	scope.Add(func() error {
+		fallbackTCPCloser()
+		return nil
+	})
 	localBackend := t.server.ExportLocalBackend()
-	t.localBackend = localBackend
+	scope.Add(func() error {
+		t.taildrop.close()
+		return nil
+	})
 	if !version.IsAppleTV() {
 		registerTaildropEndpoint(localBackend, t)
+		scope.Add(func() error {
+			unregisterTaildropEndpoint(localBackend)
+			return nil
+		})
 		go t.taildrop.start()
 	}
 	wgEngine := localBackend.ExportEngine().(wgengine.ExportedUserspaceEngine)
@@ -455,10 +532,10 @@ func (t *Endpoint) postStart() error {
 		return gonet.TranslateNetstackError(gErr)
 	}
 	icmpForwarder := tun.NewICMPForwarder(ipStack, t, t.logger)
+	scope.Add(icmpForwarder.Close)
 	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
 	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber6, icmpForwarder.HandlePacket)
 	t.stack = ipStack
-	t.icmpForwarder = icmpForwarder
 	netstack := t.server.ExportNetstack()
 	if netstack != nil {
 		previousTCP := netstack.GetTCPHandlerForFlow
@@ -518,15 +595,20 @@ func (t *Endpoint) postStart() error {
 		if err != nil {
 			return E.Cause(err, "start SSH server")
 		}
+		scope.Add(sshServer.Close)
 		t.sshReconfigHook = sshServer.OnReconfig
 		t.sshServerInstance = sshServer
 	}
-	go t.watchState()
+	go t.watchState(scope.Context())
 	t.started.Store(true)
+	scope.Add(func() error {
+		t.started.Store(false)
+		return nil
+	})
 	return nil
 }
 
-func (t *Endpoint) watchState() {
+func (t *Endpoint) watchState(ctx context.Context) {
 	localBackend := t.server.ExportLocalBackend()
 	var reportedAuthURL string
 	exitNodePending := t.exitNode != ""
@@ -541,7 +623,7 @@ func (t *Endpoint) watchState() {
 	}
 	for {
 		var busError string
-		localBackend.WatchNotifications(t.ctx, ipn.NotifyInitialState|ipn.NotifyPeerPatches, nil, func(roNotify *ipn.Notify) (keepGoing bool) {
+		localBackend.WatchNotifications(ctx, ipn.NotifyInitialState|ipn.NotifyPeerPatches, nil, func(roNotify *ipn.Notify) (keepGoing bool) {
 			if roNotify.ErrMessage != nil {
 				busError = *roNotify.ErrMessage
 				return false
@@ -586,7 +668,7 @@ func (t *Endpoint) watchState() {
 			}
 			return true
 		})
-		if t.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		if busError != "" {
@@ -595,7 +677,7 @@ func (t *Endpoint) watchState() {
 			t.logger.Warn("state watcher stopped unexpectedly, restarting")
 		}
 		select {
-		case <-t.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-time.After(time.Second):
 		}
@@ -727,36 +809,8 @@ func (t *Endpoint) Logout(ctx context.Context) error {
 	return nil
 }
 
-func (t *Endpoint) Close() error {
-	var err error
-	t.started.Store(false)
-	if t.localBackend != nil {
-		unregisterTaildropEndpoint(t.localBackend)
-		t.localBackend = nil
-	}
-	t.taildrop.close()
-	if t.icmpForwarder != nil {
-		t.icmpForwarder.Close()
-		t.icmpForwarder = nil
-	}
-	common.Close(common.PtrOrNil(t.sshServerInstance))
-	t.sshServerInstance = nil
-	if t.serverStarted {
-		err = common.Close(common.PtrOrNil(t.server))
-		t.serverStarted = false
-	}
-	netmon.RegisterInterfaceGetter(nil)
-	netns.SetControlFunc(nil)
-	netns.SetListenPacketFunc(nil)
-	if t.fallbackTCPCloser != nil {
-		t.fallbackTCPCloser()
-		t.fallbackTCPCloser = nil
-	}
-	if t.systemTun != nil {
-		t.systemTun.Close()
-		t.systemTun = nil
-	}
-	return err
+func (t *Endpoint) MultiplexEnabled() bool {
+	return true
 }
 
 func (t *Endpoint) InterfaceUpdated(ctx context.Context) {
@@ -956,26 +1010,19 @@ func (t *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 }
 
 func (t *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
-	routeDomains := t.routeDomains.Load()
-	if routeDomains == nil {
+	domains := t.domains.Load()
+	if domains == nil {
 		return false
 	}
-	domain = strings.ToLower(domain)
-	if routeDomains[domain] {
+	canonicalDomain := mDNS.CanonicalName(domain)
+	if slices.Contains(domains.searchDomains, canonicalDomain) {
 		return true
 	}
+	var magicHosts nDNSResolver.MagicDNSHosts
 	if t.started.Load() {
-		magicHosts := t.server.ExportLocalBackend().ExportMagicDNSHosts()
-		if _, found := lookupHosts(nil, magicHosts, domain); found {
-			return true
-		}
+		magicHosts = t.server.ExportLocalBackend().ExportMagicDNSHosts()
 	}
-	for _, suffix := range t.routeSuffixes.Load() {
-		if matchDomainSuffix(domain, suffix) {
-			return true
-		}
-	}
-	return !strings.Contains(domain, ".") && t.searchDomains.Load()
+	return domains.match(magicHosts, canonicalDomain, !strings.Contains(domain, "."))
 }
 
 func (t *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
@@ -1009,20 +1056,8 @@ func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCf
 	t.routerCfg = routerCfg
 	t.dnsCfg = dnsCfg
 
-	routeDomains := make(map[string]bool)
-	for fqdn := range dnsCfg.Hosts {
-		routeDomains[fqdn.WithoutTrailingDot()] = true
-	}
-	for _, fqdn := range dnsCfg.SearchDomains {
-		routeDomains[fqdn.WithoutTrailingDot()] = true
-	}
-	routeSuffixes := make([]string, 0, len(dnsCfg.Routes))
-	for fqdn := range dnsCfg.Routes {
-		routeSuffixes = append(routeSuffixes, strings.ToLower(fqdn.WithoutTrailingDot()))
-	}
-	t.routeDomains.Store(routeDomains)
-	t.routeSuffixes.Store(routeSuffixes)
-	t.searchDomains.Store(len(dnsCfg.SearchDomains) > 0)
+	domains := newTailnetDomains(dnsCfg)
+	t.domains.Store(&domains)
 
 	if t.onReconfigHook != nil {
 		t.onReconfigHook(cfg, routerCfg, dnsCfg)
@@ -1102,5 +1137,152 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 		return nil, err
 	}
-	return response.Pack()
+	compressedResponse := response.Copy()
+	compressedResponse.Compress = true
+	return compressedResponse.Pack()
+}
+
+type selfBypassPacketConn struct {
+	nettype.PacketConn
+	cleanup func()
+	once    sync.Once
+}
+
+func (c *selfBypassPacketConn) Close() error {
+	c.once.Do(func() {
+		if c.cleanup != nil {
+			c.cleanup()
+		}
+	})
+	return c.PacketConn.Close()
+}
+
+type globalNetmonHookEntry struct {
+	id              uint64
+	interfaceGetter func() ([]netmon.Interface, error)
+	defaultRoute    func() (netmon.DefaultRouteDetails, error)
+}
+
+type globalNetnsHookEntry struct {
+	id           uint64
+	controlFunc  control.Func
+	listenPacket func(ctx context.Context, network, address string) (nettype.PacketConn, error)
+}
+
+var (
+	globalHookAccess      sync.Mutex
+	globalHookNextID      uint64
+	globalNetmonHookStack []globalNetmonHookEntry
+	globalNetnsHookStack  []globalNetnsHookEntry
+)
+
+func init() {
+	// netmon.RegisterInterfaceGetter writes a non-atomic package variable read
+	// without locks by netmon.GetInterfaceList. Installing a single immutable
+	// dispatcher at init time keeps hot-replace and rollback race-free while
+	// preserving system net.Interfaces enumeration when no endpoint is active.
+	netmon.RegisterInterfaceGetter(dispatchGlobalNetmonInterfaces)
+}
+
+func dispatchGlobalNetmonInterfaces() ([]netmon.Interface, error) {
+	globalHookAccess.Lock()
+	var getter func() ([]netmon.Interface, error)
+	if len(globalNetmonHookStack) > 0 {
+		getter = globalNetmonHookStack[len(globalNetmonHookStack)-1].interfaceGetter
+	}
+	globalHookAccess.Unlock()
+	if getter != nil {
+		return getter()
+	}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	ret := make([]netmon.Interface, len(ifs))
+	for i := range ifs {
+		ret[i].Interface = &ifs[i]
+	}
+	return ret, nil
+}
+
+func registerGlobalNetmonHooks(
+	interfaceGetter func() ([]netmon.Interface, error),
+	defaultRoute func() (netmon.DefaultRouteDetails, error),
+) func() {
+	globalHookAccess.Lock()
+	globalHookNextID++
+	id := globalHookNextID
+	globalNetmonHookStack = append(globalNetmonHookStack, globalNetmonHookEntry{
+		id:              id,
+		interfaceGetter: interfaceGetter,
+		defaultRoute:    defaultRoute,
+	})
+	applyGlobalNetmonHooksLocked()
+	globalHookAccess.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			globalHookAccess.Lock()
+			wasTop := len(globalNetmonHookStack) > 0 && globalNetmonHookStack[len(globalNetmonHookStack)-1].id == id
+			globalNetmonHookStack = slices.DeleteFunc(globalNetmonHookStack, func(entry globalNetmonHookEntry) bool {
+				return entry.id == id
+			})
+			if wasTop {
+				applyGlobalNetmonHooksLocked()
+			}
+			globalHookAccess.Unlock()
+		})
+	}
+}
+
+func applyGlobalNetmonHooksLocked() {
+	if len(globalNetmonHookStack) == 0 {
+		netmon.SetDefaultRouteFunc(nil)
+		return
+	}
+	top := globalNetmonHookStack[len(globalNetmonHookStack)-1]
+	netmon.SetDefaultRouteFunc(top.defaultRoute)
+}
+
+func registerGlobalNetnsHooks(
+	controlFunc control.Func,
+	listenPacket func(ctx context.Context, network, address string) (nettype.PacketConn, error),
+) func() {
+	globalHookAccess.Lock()
+	globalHookNextID++
+	id := globalHookNextID
+	globalNetnsHookStack = append(globalNetnsHookStack, globalNetnsHookEntry{
+		id:           id,
+		controlFunc:  controlFunc,
+		listenPacket: listenPacket,
+	})
+	applyGlobalNetnsHooksLocked()
+	globalHookAccess.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			globalHookAccess.Lock()
+			wasTop := len(globalNetnsHookStack) > 0 && globalNetnsHookStack[len(globalNetnsHookStack)-1].id == id
+			globalNetnsHookStack = slices.DeleteFunc(globalNetnsHookStack, func(entry globalNetnsHookEntry) bool {
+				return entry.id == id
+			})
+			if wasTop {
+				applyGlobalNetnsHooksLocked()
+			}
+			globalHookAccess.Unlock()
+		})
+	}
+}
+
+func applyGlobalNetnsHooksLocked() {
+	if len(globalNetnsHookStack) == 0 {
+		netns.SetControlFunc(nil)
+		netns.SetListenPacketFunc(nil)
+		return
+	}
+	top := globalNetnsHookStack[len(globalNetnsHookStack)-1]
+	netns.SetControlFunc(top.controlFunc)
+	netns.SetListenPacketFunc(top.listenPacket)
 }

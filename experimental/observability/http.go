@@ -88,7 +88,7 @@ func (h *httpHandler) recentConnections(writer http.ResponseWriter, request *htt
 	if !validateQueryParameters(writer, request, "cursor", "limit", "window") {
 		return
 	}
-	limit, err := queryInteger(request, "limit", 100)
+	limit, err := queryInteger(request, "limit", min(100, h.manager.recentConnections))
 	if err != nil || limit < 1 || limit > h.manager.recentConnections {
 		writeError(writer, http.StatusBadRequest, "invalid_query_parameter", fmt.Sprintf("limit must be between 1 and %d", h.manager.recentConnections), "limit", strconv.Itoa(h.manager.recentConnections))
 		return

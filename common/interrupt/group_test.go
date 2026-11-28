@@ -17,12 +17,7 @@ func TestInterruptKeepsResourceDownloadAndClosesOutsideLock(t *testing.T) {
 	group := NewGroup()
 	var detach func()
 	closed := make(chan struct{})
-	element := group.connections.PushBack(&groupConnItem{conn: callbackCloser(func() error { detach(); close(closed); return nil }), isExternal: true})
-	detach = func() {
-		group.access.Lock()
-		defer group.access.Unlock()
-		group.connections.Remove(element)
-	}
+	detach = group.Add(callbackCloser(func() error { detach(); close(closed); return nil }), true)
 	left, right := net.Pipe()
 	defer right.Close()
 	provider := group.NewConn(left, true, true)

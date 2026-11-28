@@ -6,15 +6,13 @@ import (
 	"context"
 	"net/netip"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
+	ECommon "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
-
-	ECommon "github.com/CHIZI-0618/sing-ebpf"
 )
 
 const (
@@ -53,7 +51,7 @@ func newSharedRewrite(inbound *Inbound, options option.EBPFSharedOptions) *share
 	}
 	mapCapacity := effectiveSharedPacketRewriteMapCapacity(
 		defaultMapCapacity,
-		len(inbound.sharedBypassRuleSet) > 0 ||
+		len(inbound.sharedBypassRules.ruleSets) > 0 ||
 			len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
 			len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0,
 	)
@@ -63,7 +61,9 @@ func newSharedRewrite(inbound *Inbound, options option.EBPFSharedOptions) *share
 		mapCapacity: mapCapacity,
 		tcPriority:  inbound.tcPriority,
 	}
-	shared.udpNat = newUDPNATService(shared, shared.preparePacketConnection, inbound.udpTimeout)
+	if inbound.enableUDP {
+		shared.udpNat = newUDPNATService(shared, shared.preparePacketConnection, inbound.udpTimeout)
+	}
 	return shared
 }
 
@@ -86,11 +86,11 @@ func (s *sharedRewrite) Start(interfaceNames []string, hostAddresses []netip.Add
 	if err := dataPlane.Reconcile(interfaceNames, hostAddresses); err != nil {
 		return E.Errors(err, s.Close())
 	}
+	s.startFlowJanitor()
 	if s.sharedBackendInstance() == nil {
-		s.inbound.logger.Debug(
-			"eBPF shared packet-rewrite waiting for downstream interfaces: interfaces=[",
-			strings.Join(s.interfaces, ", "), "]",
-		)
+		s.inbound.logger.Debug("eBPF ", ebpfStructuredEvent("shared_waiting", map[string]any{
+			"interfaces": s.interfaces,
+		}))
 	}
 	return nil
 }
@@ -100,8 +100,7 @@ func (s *sharedRewrite) prepareBackend() (*ECommon.SharedPacketRewriteBackend, e
 	if s.inbound.sharedRewriteIPv6Enabled() {
 		redirectIPv6 = s.inbound.redirectIPv6Prefix
 	}
-	cgroupBackend := s.inbound.cgroupBackendInstance()
-	backend, err := ECommon.PrepareSharedPacketRewrite(cgroupBackend, ECommon.SharedPacketRewriteConfig{
+	backend, err := ECommon.PrepareSharedPacketRewrite(ECommon.SharedPacketRewriteConfig{
 		ListenerPort:  s.listeners.selectedPort(),
 		EnableTCP:     s.inbound.enableTCP,
 		EnableUDP:     s.inbound.enableUDP,
@@ -118,7 +117,7 @@ func (s *sharedRewrite) prepareBackend() (*ECommon.SharedPacketRewriteBackend, e
 	s.inbound.bypassRuleSetAccess.Lock()
 	initialPolicy, policyErr := s.inbound.combineDestinationDecisions(
 		s.inbound.sharedInitialDestinations,
-		s.inbound.sharedBypassRuleSetPolicy,
+		s.inbound.sharedBypassRules.policy,
 	)
 	if policyErr == nil {
 		_, err = backend.UpdateDestinationDecisions(initialPolicy)
@@ -140,17 +139,18 @@ func (s *sharedRewrite) sharedRewriteReady(attachments []string) {
 		return
 	}
 	s.startFlowJanitor()
-	s.inbound.logger.Debug(
-		"eBPF shared packet-rewrite active: attachments=[", strings.Join(attachments, ", "), "]",
-		", redirect_listener_port=", s.listeners.selectedPort(),
-		", dns_mode=", s.inbound.sharedDNSMode,
-		", ipv6=", s.inbound.sharedRewriteIPv6Enabled(),
-		", bypass_private_address=", s.inbound.sharedBypassPrivate,
-		", source_cidr={include:", len(s.inbound.sharedOptions.IncludeSourceCIDR),
-		", exclude:", len(s.inbound.sharedOptions.ExcludeSourceCIDR), "}",
-		", source_mac={include:", len(s.inbound.sharedIncludeMAC),
-		", exclude:", len(s.inbound.sharedExcludeMAC), "}",
-	)
+	s.inbound.logger.Debug("eBPF ", ebpfStructuredEvent("shared_active", map[string]any{
+		"attachments":            attachments,
+		"default_interface":      s.inbound.sharedOptions.DefaultInterface,
+		"listener_port":          s.listeners.selectedPort(),
+		"dns_mode":               s.inbound.sharedDNSMode,
+		"ipv6":                   s.inbound.sharedRewriteIPv6Enabled(),
+		"bypass_private_address": s.inbound.sharedBypassPrivate,
+		"source_cidr_include":    len(s.inbound.sharedOptions.IncludeSourceCIDR),
+		"source_cidr_exclude":    len(s.inbound.sharedOptions.ExcludeSourceCIDR),
+		"source_mac_include":     len(s.inbound.sharedIncludeMAC),
+		"source_mac_exclude":     len(s.inbound.sharedExcludeMAC),
+	}))
 }
 
 func (s *sharedRewrite) startListeners() error {
@@ -160,6 +160,7 @@ func (s *sharedRewrite) startListeners() error {
 		s.inbound.redirectIPv4Prefix.IsValid(),
 		s.inbound.sharedRewriteIPv6Enabled(),
 		s.newListener,
+		s.inbound.registerListenerSocket,
 	)
 }
 
@@ -182,6 +183,7 @@ func (s *sharedRewrite) Close() error {
 			if closeErr == nil {
 				closeErr = E.New("shared packet-rewrite runtime remained open after close")
 			}
+			return closeErr
 		}
 	}
 	listenerErr := s.closeListeners()
@@ -190,7 +192,7 @@ func (s *sharedRewrite) Close() error {
 }
 
 func (s *sharedRewrite) closeListeners() error {
-	return s.listeners.close()
+	return s.listeners.closeWithCleanup(s.inbound.unregisterListenerSockets)
 }
 
 func (s *sharedRewrite) IsClosed() bool {
@@ -234,196 +236,4 @@ func (s *sharedRewrite) sharedBackendInstance() *ECommon.SharedPacketRewriteBack
 		return nil
 	}
 	return dataPlane.Backend()
-}
-
-func (s *sharedRewrite) startFlowJanitor() {
-	s.janitorAccess.Lock()
-	defer s.janitorAccess.Unlock()
-	if s.janitorCancel != nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(s.inbound.ctx)
-	done := make(chan struct{})
-	s.janitorCancel = cancel
-	s.janitorDone = done
-	go s.runFlowJanitor(ctx, done)
-}
-
-func (s *sharedRewrite) stopFlowJanitor() {
-	s.janitorAccess.Lock()
-	if s.janitorCancel == nil {
-		s.janitorAccess.Unlock()
-		return
-	}
-	cancel := s.janitorCancel
-	done := s.janitorDone
-	s.janitorCancel = nil
-	s.janitorDone = nil
-	s.janitorAccess.Unlock()
-	cancel()
-	<-done
-}
-
-func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}) {
-	defer close(done)
-	var releaseTimer *time.Timer
-	var releaseTimerChannel <-chan time.Time
-	resetReleaseTimer := func(backend *ECommon.SharedPacketRewriteBackend) {
-		delay, available := backend.NextTCPFlowReleaseDelay(time.Now())
-		if !available {
-			if releaseTimer != nil {
-				releaseTimer.Stop()
-			}
-			releaseTimerChannel = nil
-			return
-		}
-		if releaseTimer == nil {
-			releaseTimer = time.NewTimer(delay)
-		} else {
-			if !releaseTimer.Stop() {
-				select {
-				case <-releaseTimer.C:
-				default:
-				}
-			}
-			releaseTimer.Reset(delay)
-		}
-		releaseTimerChannel = releaseTimer.C
-	}
-	defer func() {
-		if releaseTimer != nil {
-			releaseTimer.Stop()
-		}
-	}()
-	pressure := false
-	knownPressure := false
-	belowExitRounds := 0
-	var lastReservationFailures uint64
-	scanInProgress := false
-	for {
-		backend := s.sharedBackendInstance()
-		if backend == nil {
-			return
-		}
-		sweepRequested := false
-		select {
-		case <-ctx.Done():
-			return
-		case <-backend.TCPFlowWake():
-			resetReleaseTimer(backend)
-			knownPressure, sweepRequested = updateSharedFlowWakeState(
-				pressure,
-				knownPressure,
-				scanInProgress,
-				backend.KnownFlowUsage(),
-			)
-			if !sweepRequested {
-				continue
-			}
-		case <-releaseTimerChannel:
-		}
-		now := time.Now()
-		if !sweepRequested {
-			_, flushErr := backend.FlushReleasedTCPFlows(now, sharedFlowReleaseFlushBudget)
-			if flushErr != nil {
-				s.janitorWarnings.warn(s.inbound.logger, "flush released shared-network TCP flows: ", flushErr)
-			}
-			resetReleaseTimer(backend)
-			continue
-		}
-		dataPlane := s.dataPlaneInstance()
-		if dataPlane == nil || !dataPlane.IsEnabled() {
-			pressure = false
-			knownPressure = false
-			belowExitRounds = 0
-			scanInProgress = false
-			continue
-		}
-		reservationPressure := false
-		reservationFailures, failureErr := backend.TokenReservationFailures()
-		if failureErr != nil {
-			s.janitorWarnings.warn(s.inbound.logger, "read shared-network token reservation failures: ", failureErr)
-		} else {
-			reservationPressure = reservationFailures > lastReservationFailures
-			lastReservationFailures = reservationFailures
-		}
-		maxIdle := sharedFlowMaxIdle
-		if pressure || reservationPressure {
-			maxIdle = sharedFlowPressureMaxIdle
-		}
-		result, err := backend.SweepOrphanedFlows(maxIdle, sharedFlowFallbackScanBudget)
-		if err != nil {
-			if reservationPressure {
-				pressure = true
-			}
-			s.janitorWarnings.warn(s.inbound.logger, "sweep orphaned shared-network flows: ", err)
-		} else {
-			scanInProgress = !result.Complete
-			if !result.Complete {
-				backend.RequestMaintenance()
-				continue
-			}
-			entered, exited := false, false
-			pressure, belowExitRounds, entered, exited = updateSharedFlowPressure(
-				pressure,
-				belowExitRounds,
-				result.Usage,
-			)
-			if reservationPressure {
-				pressure = true
-				belowExitRounds = 0
-			}
-			if entered {
-				s.inbound.logger.Warn(
-					"eBPF shared-network proxy map pressure: state=", result.Usage.Entries,
-					"/", result.Usage.Capacity,
-					", max_idle=", sharedFlowPressureMaxIdle,
-				)
-			} else if exited {
-				s.inbound.logger.Info(
-					"eBPF shared-network proxy map pressure cleared: state=", result.Usage.Entries,
-					"/", result.Usage.Capacity,
-				)
-			}
-		}
-	}
-}
-
-func updateSharedFlowWakeState(pressure, knownPressure, scanInProgress bool, usage ECommon.MapUsage) (bool, bool) {
-	if !knownPressure {
-		knownPressure = flowUsagePressure(false, usage)
-	} else if !flowUsagePressure(true, usage) {
-		knownPressure = false
-	}
-	return knownPressure, pressure || knownPressure || scanInProgress
-}
-
-func flowUsagePressure(active bool, usage ECommon.MapUsage) bool {
-	if usage.Capacity == 0 {
-		return false
-	}
-	if active {
-		return uint64(usage.Entries)*100 > uint64(usage.Capacity)*sharedFlowPressureExitPercent
-	}
-	return uint64(usage.Entries)*100 >= uint64(usage.Capacity)*sharedFlowPressureEnterPercent
-}
-
-func updateSharedFlowPressure(active bool, belowExitRounds int, usage ECommon.MapUsage) (bool, int, bool, bool) {
-	if usage.Capacity == 0 {
-		return active, 0, false, false
-	}
-	if !active {
-		if uint64(usage.Entries)*100 >= uint64(usage.Capacity)*sharedFlowPressureEnterPercent {
-			return true, 0, true, false
-		}
-		return false, 0, false, false
-	}
-	if uint64(usage.Entries)*100 > uint64(usage.Capacity)*sharedFlowPressureExitPercent {
-		return true, 0, false, false
-	}
-	belowExitRounds++
-	if belowExitRounds < sharedFlowPressureExitRounds {
-		return true, belowExitRounds, false, false
-	}
-	return false, 0, false, true
 }

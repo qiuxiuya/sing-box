@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/common/dialer"
@@ -40,11 +41,12 @@ type Endpoint struct {
 	tunDevice      Device
 	returnDevice   *returnDeviceWrapper
 	device         *device.Device
+	clientBind     atomic.Pointer[ClientBind]
 	allowedIPs     *device.AllowedIPs
 	egressPool     *tun.UDPEgressPool
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
-	deviceAccess   sync.Mutex
+	stateAccess    sync.Mutex
 	pauseAccess    sync.Mutex
 	pauseUpdated   chan struct{}
 	done           chan struct{}
@@ -93,7 +95,7 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		}
 		if len(rawPeer.Reserved) > 0 {
 			if len(rawPeer.Reserved) != 3 {
-				return nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(peer.reserved))
+				return nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(rawPeer.Reserved))
 			}
 			copy(peer.reserved[:], rawPeer.Reserved[:])
 		}
@@ -173,9 +175,12 @@ func (e *Endpoint) Start(postStart bool) error {
 			recorder := powerManager.Recorder()
 			if recorder != nil {
 				attribution := &powerreport.Attribution{Endpoint: e.options.Tag}
+				counter := recorder.TrafficCounter(powerreport.TrafficEndpoint, e.options.Tag)
 				standardBind.SetIOActivityFuncs(func(size int) {
+					counter.CountIn(int64(size))
 					recorder.Touch(powerreport.DirectionInbound, size, attribution)
 				}, func(size int) {
+					counter.CountOut(int64(size))
 					recorder.Touch(powerreport.DirectionOutbound, size, attribution)
 				})
 			}
@@ -183,18 +188,18 @@ func (e *Endpoint) Start(postStart bool) error {
 		bind = standardBind
 	} else {
 		var (
-			isConnect   bool
-			connectAddr netip.AddrPort
+			destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
 			reserved    [3]uint8
 		)
 		if len(e.peers) == 1 {
 			reserved = e.peers[0].reserved
 			if e.peers[0].endpoint.IsValid() {
-				isConnect = true
-				connectAddr = e.peers[0].endpoint
+				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
 			}
 		}
-		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)
+		clientBind := NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
+		e.clientBind.Store(clientBind)
+		bind = clientBind
 	}
 	if isUDPListener || len(e.peers) > 1 {
 		for _, peer := range e.peers {
@@ -265,9 +270,9 @@ func (e *Endpoint) Start(postStart bool) error {
 		wgDevice.Close()
 		return E.Cause(err, "setup wireguard: \n", ipcConf.String())
 	}
-	e.deviceAccess.Lock()
+	e.stateAccess.Lock()
 	e.device = wgDevice
-	e.deviceAccess.Unlock()
+	e.stateAccess.Unlock()
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
 	if e.pause != nil {
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
@@ -310,8 +315,8 @@ func (e *Endpoint) startDevice() error {
 	if e.isNetworkPaused() {
 		return errNetworkPaused
 	}
-	e.deviceAccess.Lock()
-	defer e.deviceAccess.Unlock()
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
 	select {
 	case <-e.done:
 		return net.ErrClosed
@@ -372,6 +377,9 @@ func (e *Endpoint) notifyPauseUpdated() {
 func (e *Endpoint) Close() error {
 	e.closeOnce.Do(func() {
 		close(e.done)
+		if clientBind := e.clientBind.Load(); clientBind != nil {
+			_ = clientBind.Shutdown()
+		}
 		if e.pauseCallback != nil {
 			e.pause.UnregisterCallback(e.pauseCallback)
 			e.pauseCallback = nil
@@ -380,9 +388,12 @@ func (e *Endpoint) Close() error {
 			e.egressPool.Close()
 			e.egressPool = nil
 		}
-		e.deviceAccess.Lock()
-		defer e.deviceAccess.Unlock()
+		e.stateAccess.Lock()
+		defer e.stateAccess.Unlock()
 		if e.device != nil {
+			if clientBind := e.clientBind.Load(); clientBind != nil {
+				_ = clientBind.Shutdown()
+			}
 			e.device.Down()
 			e.device.Close()
 			e.device = nil
@@ -404,32 +415,41 @@ func (e *Endpoint) BindUpdate() error {
 	if e.isNetworkPaused() {
 		return nil
 	}
-	e.deviceAccess.Lock()
-	defer e.deviceAccess.Unlock()
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
 	if e.device == nil {
 		return nil
 	}
 	if e.isNetworkPaused() {
 		return nil
 	}
+	if clientBind := e.clientBind.Load(); clientBind != nil {
+		_ = clientBind.Close()
+	}
 	return e.device.BindUpdate()
 }
 
 func (e *Endpoint) onPauseUpdated(event int) {
+	switch event {
+	case pause.EventNetworkPause, pause.EventNetworkWake:
+		go e.updateNetworkPause()
+	}
+}
+
+func (e *Endpoint) updateNetworkPause() {
 	defer e.notifyPauseUpdated()
-	e.deviceAccess.Lock()
-	defer e.deviceAccess.Unlock()
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
 	if e.device == nil {
 		return
 	}
 	var err error
-	switch event {
-	case pause.EventNetworkPause:
-		err = e.device.Down()
-	case pause.EventNetworkWake:
-		if e.isNetworkPaused() {
-			return
+	if e.isNetworkPaused() {
+		if clientBind := e.clientBind.Load(); clientBind != nil {
+			_ = clientBind.Close()
 		}
+		err = e.device.Down()
+	} else {
 		err = e.device.Up()
 	}
 	if err != nil {

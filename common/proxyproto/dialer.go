@@ -34,10 +34,20 @@ func (d *Dialer) DialContext(ctx context.Context, network string, destination M.
 		if !source.IsValid() {
 			source = M.SocksaddrFromNet(conn.LocalAddr())
 		}
+		source = source.Unwrap()
+		destination = destination.Unwrap()
+		if !source.Addr.IsValid() || !destination.Addr.IsValid() {
+			conn.Close()
+			return nil, E.New("write proxy protocol header: invalid source or destination address")
+		}
 		if destination.Addr.Is6() {
 			source = M.SocksaddrFrom(netip.AddrFrom16(source.Addr.As16()), source.Port)
 		}
 		h := proxyproto.HeaderProxyFromAddrs(1, source.TCPAddr(), destination.TCPAddr())
+		if h.Command != proxyproto.PROXY || h.TransportProtocol == proxyproto.UNSPEC {
+			conn.Close()
+			return nil, E.New("write proxy protocol header: unsupported address pair")
+		}
 		_, err = h.WriteTo(conn)
 		if err != nil {
 			conn.Close()

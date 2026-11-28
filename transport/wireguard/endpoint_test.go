@@ -26,8 +26,9 @@ func TestEndpointWakeRestoresBind(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			endpoint, pauseManager, bind := newTestEndpoint(t)
 			pauseManager.DevicePause()
-			pauseManager.NetworkPause()
-			firstWake, lastWake := pauseManager.NetworkWake, pauseManager.DeviceWake
+			waitNetworkPauseUpdate(t, endpoint, pauseManager.NetworkPause)
+			networkWake := func() { waitNetworkPauseUpdate(t, endpoint, pauseManager.NetworkWake) }
+			firstWake, lastWake := networkWake, pauseManager.DeviceWake
 			if deviceWakeFirst {
 				firstWake, lastWake = lastWake, firstWake
 			}
@@ -91,9 +92,9 @@ func TestEndpointDeviceSleepAllowsTraffic(t *testing.T) {
 
 func TestEndpointTrafficRetriesFailedNetworkWake(t *testing.T) {
 	endpoint, pauseManager, bind := newTestEndpoint(t)
-	pauseManager.NetworkPause()
+	waitNetworkPauseUpdate(t, endpoint, pauseManager.NetworkPause)
 	bind.failNext.Store(true)
-	pauseManager.NetworkWake()
+	waitNetworkPauseUpdate(t, endpoint, pauseManager.NetworkWake)
 	if got := bind.opens.Load(); got != 2 {
 		t.Fatalf("network wake did not attempt to reopen bind: opens=%d", got)
 	}
@@ -179,6 +180,20 @@ func TestEndpointConcurrentPauseAndPacketWrites(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+// Network pause callbacks update the device asynchronously.
+func waitNetworkPauseUpdate(t *testing.T, endpoint *Endpoint, update func()) {
+	t.Helper()
+	endpoint.pauseAccess.Lock()
+	updated := endpoint.pauseUpdated
+	endpoint.pauseAccess.Unlock()
+	update()
+	select {
+	case <-updated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("network pause update did not finish")
+	}
 }
 
 func newTestEndpoint(t *testing.T) (*Endpoint, pause.Manager, *testEndpointBind) {

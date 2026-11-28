@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStoreResetPersistsAllocationAfterCleanRestart(t *testing.T) {
+func TestStoreResetPreservesReservationsAfterUncleanRestart(t *testing.T) {
 	t.Parallel()
 
 	for _, isIPv6 := range []bool{false, true} {
@@ -33,17 +33,19 @@ func TestStoreResetPersistsAllocationAfterCleanRestart(t *testing.T) {
 					Path:        path,
 					StoreFakeIP: true,
 				})
-				require.NoError(t, cache.Start(adapter.StartStateInitialize))
+				scope := adapter.NewScope(context.Background(), logger.NOP())
+				require.NoError(t, cache.Start(adapter.StartStateInitialize, scope))
 				closed := false
 				closeCache := func() {
 					if !closed {
 						closed = true
-						require.NoError(t, cache.Close())
+						require.NoError(t, scope.Close())
 					}
 				}
 				t.Cleanup(closeCache)
 				ctx := service.ContextWith[adapter.CacheFile](context.Background(), cache)
-				store := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fc00::/18"))
+				store, err := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fc00::/18"))
+				require.NoError(t, err)
 				require.NoError(t, store.Start())
 				return cache, store, closeCache
 			}
@@ -58,8 +60,9 @@ func TestStoreResetPersistsAllocationAfterCleanRestart(t *testing.T) {
 			beforeRestart, err := store.Create("after-reset.example", isIPv6)
 			require.NoError(t, err)
 			require.Equal(t, oldAddress, beforeRestart)
-			// A clean shutdown persists the current allocation cursor.
-			require.NoError(t, store.Close())
+			// Close the cache without calling Store.Close so pending mappings are
+			// flushed to disk without Store.Close updating metadata, matching an
+			// unclean process exit after the cache has been flushed.
 			closeCache()
 
 			_, store, _ = openStore()
@@ -72,6 +75,59 @@ func TestStoreResetPersistsAllocationAfterCleanRestart(t *testing.T) {
 			domain, loaded = store.Lookup(beforeRestart)
 			require.True(t, loaded)
 			require.Equal(t, "after-reset.example", domain)
+		})
+	}
+}
+
+func TestStoreResetCleanRestart(t *testing.T) {
+	t.Parallel()
+
+	for _, isIPv6 := range []bool{false, true} {
+		name := "IPv4"
+		if isIPv6 {
+			name = "IPv6"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "cache.db")
+			openStore := func() (*fakeip.Store, func()) {
+				cache := cachefile.New(context.Background(), logger.NOP(), option.CacheFileOptions{
+					Path:        path,
+					StoreFakeIP: true,
+				})
+				scope := adapter.NewScope(context.Background(), logger.NOP())
+				require.NoError(t, cache.Start(adapter.StartStateInitialize, scope))
+				closed := false
+				closeCache := func() {
+					if !closed {
+						closed = true
+						require.NoError(t, scope.Close())
+					}
+				}
+				t.Cleanup(closeCache)
+				ctx := service.ContextWith[adapter.CacheFile](context.Background(), cache)
+				store, err := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fc00::/18"))
+				require.NoError(t, err)
+				require.NoError(t, store.Start())
+				return store, closeCache
+			}
+
+			store, closeCache := openStore()
+			oldAddress, err := store.Create("before-reset.example", isIPv6)
+			require.NoError(t, err)
+			require.NoError(t, store.Reset())
+			require.NoError(t, store.Close())
+			closeCache()
+
+			store, closeCache = openStore()
+			_, loaded := store.Lookup(oldAddress)
+			require.False(t, loaded)
+			afterRestart, err := store.Create("after-restart.example", isIPv6)
+			require.NoError(t, err)
+			require.Equal(t, oldAddress, afterRestart)
+			require.NoError(t, store.Close())
+			closeCache()
 		})
 	}
 }

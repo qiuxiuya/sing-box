@@ -11,36 +11,59 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+const reservedAddressCount = 1024
+
 var _ adapter.FakeIPStore = (*Store)(nil)
 
 type Store struct {
-	ctx        context.Context
-	logger     logger.Logger
-	inet4Range netip.Prefix
-	inet6Range netip.Prefix
-	inet4Last  netip.Addr
-	inet6Last  netip.Addr
-	storage    adapter.FakeIPStorage
+	ctx     context.Context
+	logger  logger.Logger
+	storage adapter.FakeIPStorage
 
 	addressAccess sync.Mutex
-	inet4Current  netip.Addr
-	inet6Current  netip.Addr
+	inet4         addressPool
+	inet6         addressPool
 }
 
-func NewStore(ctx context.Context, logger logger.Logger, inet4Range netip.Prefix, inet6Range netip.Prefix) *Store {
-	store := &Store{
-		ctx:        ctx,
-		logger:     logger,
-		inet4Range: inet4Range,
-		inet6Range: inet6Range,
+type addressPool struct {
+	addressRange  netip.Prefix
+	last          netip.Addr
+	reservedStep  int
+	current       netip.Addr
+	reservedEnd   netip.Addr
+	reservedCount int
+}
+
+func NewStore(ctx context.Context, logger logger.Logger, inet4Range netip.Prefix, inet6Range netip.Prefix) (*Store, error) {
+	if inet4Range.IsValid() && inet4Range.Addr().BitLen()-inet4Range.Bits() < 2 {
+		return nil, E.New("inet4_range must have at least 2 host bits")
 	}
-	if inet4Range.IsValid() {
-		store.inet4Last = broadcastAddress(inet4Range)
+	if inet6Range.IsValid() && inet6Range.Addr().BitLen()-inet6Range.Bits() < 2 {
+		return nil, E.New("inet6_range must have at least 2 host bits")
 	}
-	if inet6Range.IsValid() {
-		store.inet6Last = broadcastAddress(inet6Range)
+	return &Store{
+		ctx:    ctx,
+		logger: logger,
+		inet4:  newAddressPool(inet4Range),
+		inet6:  newAddressPool(inet6Range),
+	}, nil
+}
+
+func newAddressPool(addressRange netip.Prefix) addressPool {
+	pool := addressPool{
+		addressRange: addressRange,
 	}
-	return store
+	if addressRange.IsValid() {
+		pool.last = broadcastAddress(addressRange)
+		hostBits := addressRange.Addr().BitLen() - addressRange.Bits()
+		if hostBits > 11 {
+			pool.reservedStep = reservedAddressCount
+		} else {
+			addressCount := 1 << hostBits
+			pool.reservedStep = max((addressCount-3)/2, 1)
+		}
+	}
+	return pool
 }
 
 func broadcastAddress(prefix netip.Prefix) netip.Addr {
@@ -59,6 +82,19 @@ func broadcastAddress(prefix netip.Prefix) netip.Addr {
 	return netip.AddrFrom16(raw)
 }
 
+func (p *addressPool) next(current netip.Addr) netip.Addr {
+	address := current.Next()
+	if address == p.last || !p.addressRange.Contains(address) {
+		address = p.addressRange.Addr().Next().Next()
+	}
+	return address
+}
+
+func (p *addressPool) resetReservation() {
+	p.reservedCount = 0
+	p.reservedEnd = p.current
+}
+
 func (s *Store) Start() error {
 	var storage adapter.FakeIPStorage
 	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
@@ -69,28 +105,38 @@ func (s *Store) Start() error {
 		storage = NewMemoryStorage()
 	}
 	metadata := storage.FakeIPMetadata()
-	if metadata != nil && metadata.Inet4Range == s.inet4Range && metadata.Inet6Range == s.inet6Range {
-		s.inet4Current = metadata.Inet4Current
-		s.inet6Current = metadata.Inet6Current
+	if metadata != nil && metadata.Inet4Range == s.inet4.addressRange && metadata.Inet6Range == s.inet6.addressRange {
+		s.inet4.current = metadata.Inet4Current
+		s.inet6.current = metadata.Inet6Current
+		s.inet4.reservedEnd = s.inet4.current
+		s.inet6.reservedEnd = s.inet6.current
 	} else {
-		s.resetCurrent()
-		_ = storage.FakeIPReset()
+		s.resetPools()
+		if err := storage.FakeIPReset(); err != nil {
+			return E.Cause(err, "reset fakeip storage")
+		}
 	}
 	s.storage = storage
 	return nil
 }
 
-func (s *Store) resetCurrent() {
-	if s.inet4Range.IsValid() {
-		s.inet4Current = s.inet4Range.Addr().Next()
+func (p *addressPool) reset() {
+	p.reservedCount = 0
+	if p.addressRange.IsValid() {
+		p.current = p.addressRange.Addr().Next()
+	} else {
+		p.current = netip.Addr{}
 	}
-	if s.inet6Range.IsValid() {
-		s.inet6Current = s.inet6Range.Addr().Next()
-	}
+	p.reservedEnd = p.current
+}
+
+func (s *Store) resetPools() {
+	s.inet4.reset()
+	s.inet6.reset()
 }
 
 func (s *Store) Contains(address netip.Addr) bool {
-	return s.inet4Range.Contains(address) || s.inet6Range.Contains(address)
+	return s.inet4.addressRange.Contains(address) || s.inet6.addressRange.Contains(address)
 }
 
 func (s *Store) Close() error {
@@ -98,14 +144,15 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.addressAccess.Lock()
-	metadata := &adapter.FakeIPMetadata{
-		Inet4Range:   s.inet4Range,
-		Inet6Range:   s.inet6Range,
-		Inet4Current: s.inet4Current,
-		Inet6Current: s.inet6Current,
-	}
-	s.addressAccess.Unlock()
-	return s.storage.FakeIPSaveMetadata(metadata)
+	defer s.addressAccess.Unlock()
+	s.inet4.resetReservation()
+	s.inet6.resetReservation()
+	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
+		Inet4Range:   s.inet4.addressRange,
+		Inet6Range:   s.inet6.addressRange,
+		Inet4Current: s.inet4.current,
+		Inet6Current: s.inet6.current,
+	})
 }
 
 func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
@@ -121,39 +168,46 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		return address, nil
 	}
 
-	var address netip.Addr
-	if !isIPv6 {
-		if !s.inet4Current.IsValid() {
-			return netip.Addr{}, E.New("missing IPv4 fakeip address range")
-		}
-		nextAddress := s.inet4Current.Next()
-		if nextAddress == s.inet4Last || !s.inet4Range.Contains(nextAddress) {
-			nextAddress = s.inet4Range.Addr().Next().Next()
-		}
-		s.inet4Current = nextAddress
-		address = nextAddress
-	} else {
-		if !s.inet6Current.IsValid() {
+	pool := &s.inet4
+	if isIPv6 {
+		pool = &s.inet6
+	}
+	if !pool.current.IsValid() {
+		if isIPv6 {
 			return netip.Addr{}, E.New("missing IPv6 fakeip address range")
 		}
-		nextAddress := s.inet6Current.Next()
-		if nextAddress == s.inet6Last || !s.inet6Range.Contains(nextAddress) {
-			nextAddress = s.inet6Range.Addr().Next().Next()
-		}
-		s.inet6Current = nextAddress
-		address = nextAddress
+		return netip.Addr{}, E.New("missing IPv4 fakeip address range")
 	}
-	err := s.storage.FakeIPStore(address, domain)
+	if pool.reservedCount == 0 {
+		reservedEnd := pool.current
+		for range pool.reservedStep {
+			reservedEnd = pool.next(reservedEnd)
+		}
+		metadata := &adapter.FakeIPMetadata{
+			Inet4Range:   s.inet4.addressRange,
+			Inet6Range:   s.inet6.addressRange,
+			Inet4Current: s.inet4.reservedEnd,
+			Inet6Current: s.inet6.reservedEnd,
+		}
+		if isIPv6 {
+			metadata.Inet6Current = reservedEnd
+		} else {
+			metadata.Inet4Current = reservedEnd
+		}
+		err := s.storage.FakeIPReserve(metadata, pool.current, reservedEnd)
+		if err != nil {
+			return netip.Addr{}, E.Cause(err, "save fakeip metadata")
+		}
+		pool.reservedEnd = reservedEnd
+		pool.reservedCount = pool.reservedStep
+	}
+	pool.reservedCount--
+	pool.current = pool.next(pool.current)
+	err := s.storage.FakeIPStore(pool.current, domain)
 	if err != nil {
 		s.logger.Warn("save FakeIP cache: ", err)
 	}
-	s.storage.FakeIPSaveMetadataAsync(&adapter.FakeIPMetadata{
-		Inet4Range:   s.inet4Range,
-		Inet6Range:   s.inet6Range,
-		Inet4Current: s.inet4Current,
-		Inet6Current: s.inet6Current,
-	})
-	return address, nil
+	return pool.current, nil
 }
 
 func (s *Store) Lookup(address netip.Addr) (string, bool) {
@@ -168,8 +222,11 @@ func (s *Store) Reset() error {
 	if err != nil {
 		return err
 	}
-	s.resetCurrent()
-	// Leave metadata persistence to normal allocation and Close. Persisting the
-	// initial cursor here could reassign saved addresses after an unclean restart.
-	return nil
+	s.resetPools()
+	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
+		Inet4Range:   s.inet4.addressRange,
+		Inet6Range:   s.inet6.addressRange,
+		Inet4Current: s.inet4.current,
+		Inet6Current: s.inet6.current,
+	})
 }

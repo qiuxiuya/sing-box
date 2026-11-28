@@ -24,32 +24,36 @@ func (o *SingBoxDocument) UnmarshalJSONContext(ctx context.Context, inputContent
 	}
 	outbounds, hasOutbounds := content.Get("outbounds")
 	if hasOutbounds {
-		outboundList, valid := outbounds.(badjson.JSONArray)
-		if !valid {
-			return E.New("outbounds must be an array")
+		if outbounds == nil {
+			content.Put("outbounds", nil)
+		} else {
+			outboundArray, isArray := outbounds.(badjson.JSONArray)
+			if !isArray {
+				return E.New("invalid outbounds: expected array")
+			}
+			var outs badjson.JSONArray
+			for i, outbound := range outboundArray {
+				outboundObj, isObject := outbound.(*badjson.JSONObject)
+				if !isObject || outboundObj == nil {
+					return E.New("invalid outbound[", i, "]: expected object")
+				}
+				typeVal, loaded := outboundObj.Get("type")
+				if !loaded {
+					return E.New("missing type in outbound[", i, "]")
+				}
+				typeStr, isString := typeVal.(string)
+				if !isString {
+					return E.New("invalid type in outbound[", i, "]: expected string")
+				}
+				switch typeStr {
+				case C.TypeDirect, C.TypeBlock, C.TypeDNS, C.TypeSelector, C.TypeURLTest, C.TypePass:
+					continue
+				default:
+					outs = append(outs, outbound)
+				}
+			}
+			content.Put("outbounds", outs)
 		}
-		var outs badjson.JSONArray
-		for i, outbound := range outboundList {
-			object, valid := outbound.(*badjson.JSONObject)
-			if !valid || object == nil {
-				return E.New("outbound[", i, "] must be an object")
-			}
-			typeVal, loaded := object.Get("type")
-			if !loaded {
-				return E.New("missing type in outbound[", i, "]")
-			}
-			outboundType, valid := typeVal.(string)
-			if !valid {
-				return E.New("outbound[", i, "] type must be a string")
-			}
-			switch outboundType {
-			case C.TypeDirect, C.TypeBlock, C.TypeDNS, C.TypeSelector, C.TypeURLTest, C.TypePass:
-				continue
-			default:
-				outs = append(outs, outbound)
-			}
-		}
-		content.Put("outbounds", outs)
 	}
 	inputContent, err = content.MarshalJSONContext(ctx)
 	if err != nil {

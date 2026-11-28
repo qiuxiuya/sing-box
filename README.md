@@ -42,10 +42,10 @@ https://sing-box.sagernet.org
 }
 ```
 
-Reject unknown SNI: If the server name of connection does not match `server_name` or any domain in `server_names`,
-and is not included in the certificate, it will be rejected.
+Reject unknown SNI: If the server name of a connection does not match `server_name` or any domain in `server_names`
+(certificate SANs are not checked), it will be rejected.
 
-拒绝未知 SNI：如果连接的 server name 与 `server_name` 或者 `server_names` 中包含的域名 不符 且 证书中不包含它，则拒绝连接。
+拒绝未知 SNI：如果连接的 server name 与 `server_name` 或 `server_names` 中显式配置的域名不符（不检查证书 SAN），则拒绝连接。
 
 ## Dialer
 

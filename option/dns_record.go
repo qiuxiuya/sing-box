@@ -112,6 +112,9 @@ func (r *DNSRejectRCode) UnmarshalJSON(bytes []byte) error {
 	var intValue int
 	err := json.Unmarshal(bytes, &intValue)
 	if err == nil {
+		if intValue < -1 || intValue > 0xFFF {
+			return E.New("invalid rcode: ", intValue)
+		}
 		if intValue == -1 {
 			*r = -1
 			return nil
@@ -145,8 +148,13 @@ func (r *DNSRejectRCode) Build() int {
 
 func (r DNSRejectRCode) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
 	return builder.Define("DNSRejectRCode", func() (*schema.Node, error) {
+		minimumValue := int64(-1)
+		maximumValue := uint64(0xFFF)
+		intNode := schema.IntegerNode()
+		intNode.Minimum = &minimumValue
+		intNode.Maximum = &maximumValue
 		values := append([]string{""}, dnsRCodeNames()...)
-		return schema.AnyOf(schema.IntegerNode(), schema.StringEnum(values...)), nil
+		return schema.AnyOf(intNode, schema.StringEnum(values...)), nil
 	})
 }
 

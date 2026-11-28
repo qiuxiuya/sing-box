@@ -77,6 +77,5 @@ func completeProcessInfo(info *adapter.ConnectionOwner, packageManager tun.Packa
 	if packages, loaded := packageManager.PackagesByID(appID); loaded {
 		packageNames = append(packageNames, packages...)
 	}
-	packageNames = common.Uniq(packageNames)
-	info.AndroidPackageNames = packageNames
+	info.AndroidPackageNames = common.Uniq(packageNames)
 }

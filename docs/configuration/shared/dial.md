@@ -12,7 +12,7 @@ icon: material/new-box
     :material-plus: [disable_tcp_keep_alive](#disable_tcp_keep_alive)  
     :material-plus: [tcp_keep_alive](#tcp_keep_alive)  
     :material-plus: [tcp_keep_alive_interval](#tcp_keep_alive_interval)  
-    :material-plus: [tcp_keep_alive_count](#tcp_keep_alive_count)  
+    :material-plus: [tcp_keep_alive_count](#tcp_keep_alive_count)\
     :material-plus: [bind_address_no_port](#bind_address_no_port)
 
 !!! quote "Changes in sing-box 1.12.0"
@@ -122,7 +122,7 @@ Reuse listener address.
 Set network namespace, name or path.
 
 Since sing-box 1.14.0, the tag of a [network namespace](/configuration/network-namespace/) can also be used.
-Referencing an `unshare` network namespace should be avoided, since its only route out is the tun interface managed by sing-box itself.
+Referencing an `unshare` network namespace should be avoided.
 
 #### connect_timeout
 
@@ -198,7 +198,7 @@ Setting this option directly to a string is equivalent to setting `server` of th
 | Outbound/Endpoints | Effected domains         |
 |--------------------|--------------------------|
 | `direct`           | Domain in request        | 
-| others             | Domain in server address |
+| others             | Domain in server address, domain of the ECH config query |
 
 #### network_strategy
 
@@ -279,8 +279,8 @@ Available values: `prefer_ipv4`, `prefer_ipv6`, `ipv4_only`, `ipv6_only`.
 
 If set, the requested domain name will be resolved to IP before connect.
 
-| Outbound | Effected domains         | Fallback Value                            |
-|----------|--------------------------|-------------------------------------------|
-| `direct` | Domain in request        | Take `inbound.domain_strategy` if not set | 
-| others   | Domain in server address | /                                         |
+| Outbound | Effected domains         |
+|----------|--------------------------|
+| `direct` | Domain in request        |
+| others   | Domain in server address |
 

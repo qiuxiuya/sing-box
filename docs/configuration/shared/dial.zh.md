@@ -12,7 +12,7 @@ icon: material/new-box
     :material-plus: [disable_tcp_keep_alive](#disable_tcp_keep_alive)  
     :material-plus: [tcp_keep_alive](#tcp_keep_alive)  
     :material-plus: [tcp_keep_alive_interval](#tcp_keep_alive_interval)  
-    :material-plus: [tcp_keep_alive_count](#tcp_keep_alive_count)  
+    :material-plus: [tcp_keep_alive_count](#tcp_keep_alive_count)\
     :material-plus: [bind_address_no_port](#bind_address_no_port)
 
 !!! quote "sing-box 1.12.0 中的更改"
@@ -122,7 +122,7 @@ icon: material/new-box
 设置网络命名空间，名称或路径。
 
 自 sing-box 1.14.0 起，也可以使用[网络命名空间](/zh/configuration/network-namespace/)的标签。
-应避免引用 `unshare` 类型的网络命名空间，因为其唯一出口是由 sing-box 自身管理的 tun 接口。
+应避免引用 `unshare` 类型的网络命名空间。
 
 #### connect_timeout
 
@@ -196,7 +196,7 @@ TCP keep-alive 探测次数。
 | 出站/端点       | 受影响的域名                |
 |----------------|---------------------------|
 | `direct`       | 请求中的域名                | 
-| 其他类型        | 服务器地址中的域名           |
+| 其他类型        | 服务器地址中的域名、ECH 配置查询的域名 |
 
 #### network_strategy
 
@@ -268,7 +268,7 @@ TCP keep-alive 探测次数。
 
 如果设置，域名将在请求发出之前解析为 IP。
 
-| 出站       | 受影响的域名    | 默认回退值                     |
-|----------|-----------|---------------------------|
-| `direct` | 请求中的域名    | `inbound.domain_strategy` | 
-| others   | 服务器地址中的域名 | /                         |
+| 出站       | 受影响的域名    |
+|----------|-----------|
+| `direct` | 请求中的域名    |
+| others   | 服务器地址中的域名 |

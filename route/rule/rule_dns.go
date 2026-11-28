@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
@@ -113,7 +114,8 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 	rule := &DefaultDNSRule{
 		abstractDefaultRule: abstractDefaultRule{
 			abstractRule: abstractRule{
-				uuid: id.String(),
+				uuid:    id.String(),
+				history: service.PtrFromContext[urltest.HistoryStorage](ctx),
 			},
 			invert: options.Invert,
 			action: NewDNSRuleAction(logger, options.DNSRuleAction),
@@ -322,8 +324,8 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
-	if len(options.ClashMode) > 0 {
-		item := NewClashModeItem(ctx, options.ClashMode)
+	if clashModes := option.NormalizeClashModes(options.ClashMode); len(clashModes) > 0 {
+		item := NewClashModeItem(ctx, clashModes)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
@@ -503,7 +505,8 @@ func NewLogicalDNSRule(ctx context.Context, logger log.ContextLogger, options op
 	r := &LogicalDNSRule{
 		abstractLogicalRule: abstractLogicalRule{
 			abstractRule: abstractRule{
-				uuid: id.String(),
+				uuid:    id.String(),
+				history: service.PtrFromContext[urltest.HistoryStorage](ctx),
 			},
 			rules:  make([]adapter.HeadlessRule, len(options.Rules)),
 			invert: options.Invert,

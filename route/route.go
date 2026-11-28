@@ -1,14 +1,18 @@
 package route
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/sniff"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -25,8 +29,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
-
-	"golang.org/x/exp/slices"
 )
 
 var defaultPacketSniffers = []sniff.PacketSniffer{
@@ -44,12 +46,9 @@ var defaultPacketSniffers = []sniff.PacketSniffer{
 // Deprecated: use RouteConnectionEx instead.
 func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routeConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	r.RouteConnectionEx(ctx, conn, metadata, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	if err != nil {
-		return err
-	}
 	select {
 	case <-done:
 	case <-r.ctx.Done():
@@ -109,6 +108,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
 	if err != nil {
+		buf.ReleaseMulti(buffers)
 		return err
 	}
 	var selectedOutbound adapter.Outbound
@@ -121,10 +121,6 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 				buf.ReleaseMulti(buffers)
 				return E.New("outbound not found: ", action.Outbound)
 			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkTCP) {
-				buf.ReleaseMulti(buffers)
-				return E.New("TCP is not supported by outbound: ", selectedOutbound.Tag())
-			}
 		case *R.RuleActionBypass:
 			if action.Outbound == "" {
 				break
@@ -135,10 +131,6 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 				buf.ReleaseMulti(buffers)
 				return E.New("outbound not found: ", action.Outbound)
 			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkTCP) {
-				buf.ReleaseMulti(buffers)
-				return E.New("TCP is not supported by outbound: ", selectedOutbound.Tag())
-			}
 		case *R.RuleActionReject:
 			buf.ReleaseMulti(buffers)
 			if action.Method == C.RuleActionRejectMethodReply {
@@ -146,7 +138,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 			}
 			return action.Error(ctx)
 		case *R.RuleActionHijackDNS:
-			for _, buffer := range buffers {
+			for _, buffer := range slices.Backward(buffers) {
 				conn = bufio.NewCachedConn(conn, buffer)
 			}
 			N.CloseOnHandshakeFailure(conn, onClose, r.hijackDNSStream(ctx, conn, metadata))
@@ -154,46 +146,106 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		}
 	}
 	if selectedRule == nil {
-		defaultOutbound := r.outbound.Default()
-		if !common.Contains(defaultOutbound.Network(), N.NetworkTCP) {
-			buf.ReleaseMulti(buffers)
-			return E.New("TCP is not supported by default outbound: ", defaultOutbound.Tag())
-		}
-		selectedOutbound = defaultOutbound
+		selectedOutbound = r.outbound.Default()
 	}
-
-	for _, buffer := range buffers {
+	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP, &metadata)
+	if err != nil {
+		buf.ReleaseMulti(buffers)
+		return err
+	}
+	for _, buffer := range slices.Backward(buffers) {
 		conn = bufio.NewCachedConn(conn, buffer)
 	}
 	if selectedRule != nil {
 		metadata.RouteRule = selectedRule.String()
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
-	metadata.InitExtended()
+	metadata.OutboundChain = chain
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
-	if outboundHandler, isHandler := selectedOutbound.(adapter.ConnectionHandler); isHandler {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+	if !interrupt.IsResourceDownloadFromContext(ctx) {
+		onClose = registerInterrupt(chain, conn, onClose)
+	}
+	outbound := chain[len(chain)-1]
+	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 	} else {
-		r.connection.NewConnection(ctx, selectedOutbound, conn, metadata, onClose)
+		r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
 	}
 	return nil
 }
 
+// Pass applies to a direct route target or the selected member of one selector,
+// matching the pass outbound's routing semantics without consuming dynamic selection.
+func isPassOutbound(manager adapter.OutboundManager, tag string) bool {
+	if tag == "" {
+		return false
+	}
+	outbound, loaded := manager.Outbound(tag)
+	if !loaded || outbound == nil {
+		return false
+	}
+	if outbound.Type() == C.TypeSelector {
+		group, ok := outbound.(adapter.OutboundGroup)
+		if !ok {
+			return false
+		}
+		outbound = group.Selected(N.NetworkTCP)
+	}
+	return outbound != nil && outbound.Type() == C.TypePass
+}
+
+func resolveOutbound(outbound adapter.Outbound, network string, metadata *adapter.InboundContext) ([]adapter.Outbound, error) {
+	chain := []adapter.Outbound{outbound}
+	for {
+		group, isGroup := outbound.(adapter.OutboundGroup)
+		if !isGroup {
+			break
+		}
+		if connectionGroup, ok := group.(adapter.ConnectionOutboundGroup); ok {
+			selectionMetadata := *metadata
+			selectionMetadata.Network = network
+			outbound = connectionGroup.SelectConnection(&selectionMetadata)
+		} else {
+			outbound = group.Selected(network)
+		}
+		if outbound == nil {
+			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
+		}
+		chain = append(chain, outbound)
+	}
+	if !common.Contains(outbound.Network(), network) {
+		return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", outbound.Tag())
+	}
+	return chain, nil
+}
+
+func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
+	var removers []func()
+	for _, outbound := range chain {
+		group, isGroup := outbound.(adapter.OutboundGroup)
+		if !isGroup {
+			continue
+		}
+		removers = append(removers, group.AttachConnection(closer))
+	}
+	if len(removers) == 0 {
+		return onClose
+	}
+	return N.AppendClose(onClose, func(it error) {
+		for _, remove := range removers {
+			remove()
+		}
+	})
+}
+
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routePacketConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	r.RoutePacketConnectionEx(ctx, conn, metadata, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	if err != nil {
-		conn.Close()
-		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
-			r.logger.DebugContext(ctx, "connection closed: ", err)
-		} else {
-			r.logger.ErrorContext(ctx, err)
-		}
-	}
 	select {
 	case <-done:
 	case <-r.ctx.Done():
@@ -245,6 +297,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
 	if err != nil {
+		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
 	var selectedOutbound adapter.Outbound
@@ -258,10 +311,6 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return E.New("outbound not found: ", action.Outbound)
 			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) {
-				N.ReleaseMultiPacketBuffer(packetBuffers)
-				return E.New("UDP is not supported by outbound: ", selectedOutbound.Tag())
-			}
 		case *R.RuleActionBypass:
 			if action.Outbound == "" {
 				break
@@ -271,10 +320,6 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 			if !loaded {
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return E.New("outbound not found: ", action.Outbound)
-			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) {
-				N.ReleaseMultiPacketBuffer(packetBuffers)
-				return E.New("UDP is not supported by outbound: ", selectedOutbound.Tag())
 			}
 		case *R.RuleActionReject:
 			N.ReleaseMultiPacketBuffer(packetBuffers)
@@ -287,14 +332,14 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		}
 	}
 	if selectedRule == nil || selectReturn {
-		defaultOutbound := r.outbound.Default()
-		if !common.Contains(defaultOutbound.Network(), N.NetworkUDP) {
-			N.ReleaseMultiPacketBuffer(packetBuffers)
-			return E.New("UDP is not supported by outbound: ", defaultOutbound.Tag())
-		}
-		selectedOutbound = defaultOutbound
+		selectedOutbound = r.outbound.Default()
 	}
-	for _, buffer := range packetBuffers {
+	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP, &metadata)
+	if err != nil {
+		N.ReleaseMultiPacketBuffer(packetBuffers)
+		return err
+	}
+	for _, buffer := range slices.Backward(packetBuffers) {
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
 		N.PutPacketBuffer(buffer)
 	}
@@ -302,7 +347,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		metadata.RouteRule = selectedRule.String()
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
-	metadata.InitExtended()
+	metadata.OutboundChain = chain
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
@@ -310,10 +355,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	onClose = r.wrapQUICSniffIdleCache(metadata, onClose)
-	if outboundHandler, isHandler := selectedOutbound.(adapter.PacketConnectionHandler); isHandler {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+	if !interrupt.IsResourceDownloadFromContext(ctx) {
+		onClose = registerInterrupt(chain, conn, onClose)
+	}
+	outbound := chain[len(chain)-1]
+	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
 	} else {
-		r.connection.NewPacketConnection(ctx, selectedOutbound, conn, metadata, onClose)
+		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
 	}
 	return nil
 }
@@ -330,13 +380,13 @@ func (r *Router) wrapQUICSniffIdleCache(metadata adapter.InboundContext, onClose
 			destination = metadata.OriginDestination
 		}
 	}
-	sniffHost := metadata.SniffHost
-	return N.OnceClose(func(err error) {
-		r.refreshQUICSniff(source, destination, sniffHost)
+	result := quicSniffResult{host: metadata.SniffHost, hasECHExtension: metadata.SniffHasECHExtension}
+	return func(err error) {
+		r.refreshQUICSniff(source, destination, result)
 		if onClose != nil {
 			onClose(err)
 		}
-	})
+	}
 }
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
@@ -490,10 +540,11 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 			return continueResult
 		}
 	}
-	outbound, flowAction := r.selectPreMatchOutbound(metadata, outbound, 0)
-	if outbound == nil {
+	chain, flowAction := r.selectPreMatchOutbound(metadata, outbound, 0)
+	if len(chain) == 0 {
 		return continueResult
 	}
+	outbound = chain[len(chain)-1]
 	if flowAction != adapter.PreMatchFlow {
 		return adapter.PreMatchResult{Action: flowAction, Outbound: outbound}
 	}
@@ -557,13 +608,18 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	} else if metadata.Destination != packetDestination {
 		result.Destination = metadata.Destination.AddrPort()
 	}
+	metadata.OutboundChain = chain
 	metadataCopy := *metadata
 	result.NewTracker = func() tun.FlowTracker {
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source.AddrString(), " to ", metadataCopy.Destination.AddrString(), " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
+		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
 		flowTrackers = append(flowTrackers, newFlowLogger(ctx, r.logger, metadataCopy, outbound))
+		flowInterrupter := newFlowInterrupter(chain)
+		if flowInterrupter != nil {
+			flowTrackers = append(flowTrackers, flowInterrupter)
+		}
 		if onClose := r.wrapQUICSniffIdleCache(metadataCopy, nil); onClose != nil {
-			flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: onClose})
+			flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: N.OnceClose(onClose)})
 		}
 		for _, tracker := range r.trackers {
 			flowTracker := tracker.RoutedFlow(ctx, metadataCopy, matchedRule, outbound)
@@ -574,26 +630,36 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		if len(flowTrackers) == 1 {
 			return flowTrackers[0]
 		}
-		return multiFlowTracker(flowTrackers)
+		return &multiFlowTracker{trackers: flowTrackers}
 	}
 	return result
 }
 
-func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbound adapter.Outbound, depth int) (adapter.Outbound, adapter.PreMatchAction) {
+func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbound adapter.Outbound, depth int) ([]adapter.Outbound, adapter.PreMatchAction) {
 	if outbound == nil || depth > 8 {
 		return nil, adapter.PreMatchContinue
 	}
 	if preMatchGroup, isPreMatchGroup := outbound.(adapter.PreMatchOutboundGroup); isPreMatchGroup {
-		return preMatchGroup.SelectPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
-			return r.selectPreMatchOutbound(metadata, selectedOutbound, depth+1)
+		var selectedChain []adapter.Outbound
+		selected, action := preMatchGroup.SelectPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
+			chain, action := r.selectPreMatchOutbound(metadata, selectedOutbound, depth+1)
+			if len(chain) == 0 {
+				return nil, action
+			}
+			selectedChain = chain
+			return chain[len(chain)-1], action
 		})
-	}
-	if group, isGroup := outbound.(adapter.OutboundGroup); isGroup {
-		selectedOutbound, selectedLoaded := r.outbound.Outbound(group.Now())
-		if !selectedLoaded {
+		if selected == nil || len(selectedChain) == 0 {
 			return nil, adapter.PreMatchContinue
 		}
-		return r.selectPreMatchOutbound(metadata, selectedOutbound, depth+1)
+		return append([]adapter.Outbound{outbound}, selectedChain...), action
+	}
+	if group, isGroup := outbound.(adapter.OutboundGroup); isGroup {
+		chain, action := r.selectPreMatchOutbound(metadata, group.Selected(metadata.Network), depth+1)
+		if len(chain) == 0 {
+			return nil, action
+		}
+		return append([]adapter.Outbound{outbound}, chain...), action
 	}
 	if !common.Contains(outbound.Network(), metadata.Network) {
 		return nil, adapter.PreMatchContinue
@@ -606,7 +672,10 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	if flowAction == adapter.PreMatchContinue {
 		return nil, adapter.PreMatchContinue
 	}
-	return outbound, flowAction
+	if flowAction == adapter.PreMatchFlow && metadata.Destination.IsDomain() && !metadata.FakeIP && !metadata.DestOverride {
+		return nil, adapter.PreMatchContinue
+	}
+	return []adapter.Outbound{outbound}, flowAction
 }
 
 func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.InboundContext) error {
@@ -646,8 +715,11 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 		domain, loaded := r.dns.LookupReverseMapping(metadata.Destination.Addr)
 		if loaded {
 			metadata.Domain = domain
-			r.logger.DebugContext(ctx, "found reserve mapped domain: ", metadata.Domain)
+			r.logger.DebugContext(ctx, "found reverse mapped domain: ", metadata.Domain)
 		}
+	}
+	if domain := cmp.Or(metadata.Destination.Fqdn, metadata.Domain); domain != "" && r.dns != nil {
+		metadata.ECHPublicName = r.dns.LookupECHPublicName(domain)
 	}
 	if metadata.Destination.IsIPv4() {
 		metadata.IPVersion = 4
@@ -709,12 +781,6 @@ match:
 			applyRouteOptionsOverride(metadata, routeOptions)
 			if routeOptions.NetworkStrategy != nil {
 				metadata.NetworkStrategy = routeOptions.NetworkStrategy
-			}
-			if len(routeOptions.NetworkType) > 0 {
-				metadata.NetworkType = routeOptions.NetworkType
-			}
-			if len(routeOptions.FallbackNetworkType) > 0 {
-				metadata.FallbackNetworkType = routeOptions.FallbackNetworkType
 			}
 			if routeOptions.FallbackDelay != 0 {
 				metadata.FallbackDelay = routeOptions.FallbackDelay
@@ -881,7 +947,6 @@ func (r *Router) actionSniff(
 			}
 			goto finally
 		}
-		packetBuffers = inputPacketBuffers
 		for {
 			var (
 				sniffBuffer = buf.NewPacket()
@@ -1038,26 +1103,6 @@ func isAllIPv6(addresses []netip.Addr) bool {
 		}
 	}
 	return true
-}
-
-// Pass applies to a direct route target or the selected member of one selector,
-// matching the pass outbound's routing semantics without consuming dynamic selection.
-func isPassOutbound(manager adapter.OutboundManager, tag string) bool {
-	if tag == "" {
-		return false
-	}
-	outbound, loaded := manager.Outbound(tag)
-	if !loaded || outbound == nil {
-		return false
-	}
-	if outbound.Type() == C.TypeSelector {
-		group, ok := outbound.(adapter.SelectorGroup)
-		if !ok {
-			return false
-		}
-		outbound = group.Selected()
-	}
-	return outbound != nil && outbound.Type() == C.TypePass
 }
 
 func (r *Router) Rule(uuid string) (adapter.Rule, bool) {

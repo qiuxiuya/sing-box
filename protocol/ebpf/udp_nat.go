@@ -33,6 +33,7 @@ type udpNATPrepareFunc func(
 // cookies, ingress interfaces, and local/shared data planes.
 type udpNATService struct {
 	cache                          *freelru.Cache[udpSessionKey, *udpNATConn]
+	cacheAccess                    sync.Mutex
 	handler                        N.UDPConnectionHandlerEx
 	prepare                        udpNATPrepareFunc
 	timeout                        time.Duration
@@ -48,9 +49,25 @@ type udpNATService struct {
 	pendingReleaseCapacityRejected atomic.Uint64
 	closed                         atomic.Bool
 	closeOnce                      sync.Once
+	startAccess                    sync.Mutex
+	started                        bool
 }
 
 func newUDPNATService(
+	handler N.UDPConnectionHandlerEx,
+	prepare udpNATPrepareFunc,
+	timeout time.Duration,
+) *udpNATService {
+	service := newIdleUDPNATService(handler, prepare, timeout)
+	service.start()
+	return service
+}
+
+// newIdleUDPNATService builds the service without its cleanup goroutine, so an
+// inbound can be constructed and closed, as for a configuration check, without
+// leaving a goroutine behind. start launches the goroutine once the inbound
+// has registered its cleanup with the lifecycle scope.
+func newIdleUDPNATService(
 	handler N.UDPConnectionHandlerEx,
 	prepare udpNATPrepareFunc,
 	timeout time.Duration,
@@ -85,9 +102,18 @@ func newUDPNATService(
 	cache.SetOnEvict(func(_ udpSessionKey, conn *udpNATConn) {
 		conn.closeFromCache()
 	})
-	service.cleanupWait.Add(1)
-	go service.cleanupLoop()
 	return service
+}
+
+func (s *udpNATService) start() {
+	s.startAccess.Lock()
+	defer s.startAccess.Unlock()
+	if s.started || s.closed.Load() {
+		return
+	}
+	s.started = true
+	s.cleanupWait.Add(1)
+	go s.cleanupLoop()
 }
 
 func (s *udpNATService) NewPacket(
@@ -127,12 +153,13 @@ func (s *udpNATService) connection(
 	destination M.Socksaddr,
 	userData any,
 ) (*udpNATConn, bool) {
+	s.cacheAccess.Lock()
+	defer s.cacheAccess.Unlock()
 	if s.closed.Load() {
 		return nil, false
 	}
 	var (
 		newContext context.Context
-		newOnClose N.CloseHandlerFunc
 	)
 	conn, updated, loaded := s.cache.GetAndRefreshOrAdd(key, func() (*udpNATConn, bool) {
 		ok, ctx, writer, onClose := s.prepare(key, source, destination, userData)
@@ -148,13 +175,13 @@ func (s *udpNATService) connection(
 			packetChan:   make(chan *N.PacketBuffer, 64),
 			doneChan:     make(chan struct{}),
 			readDeadline: pipe.MakeDeadline(),
+			onClose:      onClose,
 		}
 		newConn.cleanupEntry = &udpNATCleanupEntry{
 			conn:  newConn,
 			index: -1,
 		}
 		newContext = ctx
-		newOnClose = onClose
 		return newConn, true
 	})
 	if !loaded {
@@ -162,28 +189,24 @@ func (s *udpNATService) connection(
 	}
 	if s.closed.Load() {
 		s.cache.Remove(key)
-		if !updated && newOnClose != nil {
-			newOnClose(net.ErrClosed)
+		if !updated {
+			conn.handleClose(net.ErrClosed)
 		}
 		return nil, false
 	}
 	if !updated {
 		if !s.registerReleaseConnection(conn) {
 			s.cache.Remove(key)
-			if newOnClose != nil {
-				newOnClose(net.ErrClosed)
-			}
+			conn.handleClose(net.ErrClosed)
 			return nil, false
 		}
 		s.cleanup.addOrUpdate(conn.cleanupEntry, time.Now().Add(s.timeout))
 		if conn.isClosed() {
 			s.cache.Remove(key)
-			if newOnClose != nil {
-				newOnClose(net.ErrClosed)
-			}
+			conn.handleClose(net.ErrClosed)
 			return nil, false
 		}
-		go s.handler.NewPacketConnectionEx(newContext, conn, source, destination, newOnClose)
+		go s.handler.NewPacketConnectionEx(newContext, conn, source, destination, conn.handleClose)
 	}
 	return conn, loaded
 }
@@ -270,7 +293,11 @@ func (c *udpNATConn) enqueuePacketLocked(buffer *buf.Buffer, destination M.Socks
 }
 
 func (s *udpNATService) Purge() {
-	s.cache.Purge()
+	if s != nil {
+		s.cacheAccess.Lock()
+		defer s.cacheAccess.Unlock()
+		s.cache.Purge()
+	}
 }
 
 const (
@@ -284,7 +311,7 @@ const (
 // TC and shared sessions are deliberately excluded: they keep deadline-based
 // cleanup and do not install a cgroup socket-release observer.
 func (s *udpNATService) ReleaseSocket(socketCookie uint64) {
-	if socketCookie == 0 || s.closed.Load() {
+	if s == nil || socketCookie == 0 || s.closed.Load() {
 		return
 	}
 	s.socketReleaseEvents.Add(1)
@@ -358,11 +385,18 @@ func (s *udpNATService) unregisterReleaseConnection(conn *udpNATConn) {
 }
 
 func (s *udpNATService) Close() error {
+	if s == nil {
+		return nil
+	}
 	s.closeOnce.Do(func() {
+		s.startAccess.Lock()
 		s.closed.Store(true)
+		s.startAccess.Unlock()
 		close(s.cleanupDone)
 		s.cleanupWait.Wait()
+		s.cacheAccess.Lock()
 		s.cache.Purge()
+		s.cacheAccess.Unlock()
 		s.cleanup.clear()
 		s.releaseAccess.Lock()
 		clear(s.releaseConnections)
@@ -387,6 +421,8 @@ type udpNATConn struct {
 	readDeadline    pipe.Deadline
 	readWaitOptions N.ReadWaitOptions
 	cleanupEntry    *udpNATCleanupEntry
+	onClose         N.CloseHandlerFunc
+	cleanupOnce     sync.Once
 }
 
 var (
@@ -512,6 +548,8 @@ func (c *udpNATConn) SetHandler(handler N.UDPHandlerEx) {
 }
 
 func (c *udpNATConn) Timeout() time.Duration {
+	c.service.cacheAccess.Lock()
+	defer c.service.cacheAccess.Unlock()
 	conn, lifetime, loaded := c.cache.PeekWithLifetime(c.key)
 	if !loaded || conn != c {
 		return 0
@@ -520,6 +558,8 @@ func (c *udpNATConn) Timeout() time.Duration {
 }
 
 func (c *udpNATConn) SetTimeout(timeout time.Duration) bool {
+	c.service.cacheAccess.Lock()
+	defer c.service.cacheAccess.Unlock()
 	updated := c.cache.UpdateLifetime(c.key, c, timeout)
 	if !updated {
 		return false
@@ -535,7 +575,9 @@ func (c *udpNATConn) SetTimeout(timeout time.Duration) bool {
 func (c *udpNATConn) Close() error {
 	c.close()
 	if !c.service.closed.Load() {
+		c.service.cacheAccess.Lock()
 		c.service.cleanup.addOrUpdate(c.cleanupEntry, time.Now())
+		c.service.cacheAccess.Unlock()
 	}
 	return nil
 }
@@ -565,6 +607,19 @@ func (c *udpNATConn) close() {
 func (c *udpNATConn) closeFromCache() {
 	c.close()
 	c.service.cleanup.remove(c.cleanupEntry)
+	c.handleClose(net.ErrClosed)
+}
+
+// handleClose owns the cleanup callback passed to the downstream handler. The
+// cache can evict a connection before the handler gets a chance to close it,
+// so eviction must run the same callback. Once also protects the normal
+// handler-close path from repeating map cleanup.
+func (c *udpNATConn) handleClose(err error) {
+	c.cleanupOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose(err)
+		}
+	})
 }
 
 func (c *udpNATConn) isClosed() bool {

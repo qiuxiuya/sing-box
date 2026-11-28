@@ -32,12 +32,15 @@ func TestFlowDomainResolveOptionsDuringFirstDial(t *testing.T) {
 	})
 	require.NoError(t, err)
 	outbound := rawOutbound.(*Outbound)
-	t.Cleanup(func() { require.NoError(t, outbound.Close()) })
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, outbound.Start(adapter.StartStateInitialize, scope))
 	expected := adapter.DNSQueryOptions{
-		Transport:    transport,
-		Strategy:     C.DomainStrategyIPv4Only,
-		Timeout:      3 * time.Second,
-		DisableCache: true,
+		Transport:             transport,
+		Strategy:              C.DomainStrategyIPv4Only,
+		Timeout:               3 * time.Second,
+		DisableCache:          true,
+		DisableReverseMapping: true,
 	}
 	require.Equal(t, expected, outbound.FlowDomainResolveOptions())
 	// Exercise an L3 resolver read concurrently with the first L4 dial, which

@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 
+	"github.com/sagernet/sing/common/logger"
+
 	mDNS "github.com/miekg/dns"
 )
 
 var errResolvedUnavailable = errors.New("resolved interface unavailable")
+
+func NewResolvedResolver(ctx context.Context, logger logger.ContextLogger) (ResolvedResolver, error) {
+	return newResolvedResolver(ctx, logger, false)
+}
 
 type ResolvedResolver interface {
 	Start() error
@@ -15,6 +21,5 @@ type ResolvedResolver interface {
 	Reset()
 	Environment() []string
 	Fallback() bool
-	Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error)
 	ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error))
 }

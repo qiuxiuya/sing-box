@@ -15,17 +15,22 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
-var _ adapter.ProviderManager = (*Manager)(nil)
+var (
+	_ adapter.ProviderManager       = (*Manager)(nil)
+	_ adapter.ProviderStartNotifier = (*Manager)(nil)
+)
 
 type Manager struct {
-	ctx           context.Context
-	logger        log.ContextLogger
-	registry      adapter.ProviderRegistry
-	access        sync.Mutex
-	started       bool
-	stage         adapter.StartStage
-	providers     []adapter.Provider
-	providerByTag map[string]adapter.Provider
+	ctx                 context.Context
+	logger              log.ContextLogger
+	registry            adapter.ProviderRegistry
+	access              sync.Mutex
+	started             bool
+	stage               adapter.StartStage
+	providers           []adapter.Provider
+	providerByTag       map[string]adapter.Provider
+	initialLoadComplete bool
+	onStarted           []func()
 }
 
 func NewManager(ctx context.Context, logger logger.ContextLogger, registry adapter.ProviderRegistry) *Manager {
@@ -40,7 +45,10 @@ func NewManager(ctx context.Context, logger logger.ContextLogger, registry adapt
 func (m *Manager) Initialize() {
 }
 
-func (m *Manager) Start(stage adapter.StartStage) error {
+func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateInitialize {
+		scope.Add(m.Close)
+	}
 	m.access.Lock()
 	if m.started && m.stage >= stage {
 		panic("already started")
@@ -49,7 +57,7 @@ func (m *Manager) Start(stage adapter.StartStage) error {
 	m.stage = stage
 	providers := m.providers
 	m.access.Unlock()
-	if stage == adapter.StartStateStart && len(providers) > 0 {
+	if stage == adapter.StartStateStart {
 		startContext := adapter.NewHTTPStartContext()
 		defer startContext.Close()
 		for _, provider := range providers {
@@ -62,9 +70,27 @@ func (m *Manager) Start(stage adapter.StartStage) error {
 				}
 			}
 		}
-		return nil
+		m.access.Lock()
+		m.initialLoadComplete = true
+		callbacks := m.onStarted
+		m.onStarted = nil
+		m.access.Unlock()
+		for _, callback := range callbacks {
+			callback()
+		}
 	}
 	return nil
+}
+
+func (m *Manager) OnProvidersStarted(callback func()) {
+	m.access.Lock()
+	if !m.initialLoadComplete {
+		m.onStarted = append(m.onStarted, callback)
+		m.access.Unlock()
+		return
+	}
+	m.access.Unlock()
+	callback()
 }
 
 func (m *Manager) Close() error {
@@ -75,6 +101,8 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.started = false
+	m.initialLoadComplete = false
+	m.onStarted = nil
 	providers := m.providers
 	m.providers = nil
 	m.access.Unlock()
@@ -88,7 +116,7 @@ func (m *Manager) Close() error {
 			monitor.Finish()
 		}
 	}
-	return nil
+	return err
 }
 
 func (m *Manager) Providers() []adapter.Provider {

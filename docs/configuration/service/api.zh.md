@@ -10,13 +10,14 @@ sing-box API 服务是用于观察与控制正在运行的 sing-box 实例的 gR
 
 它可以由 iOS、macOS 和 Android 上的 [sing-box 图形客户端](/zh/clients/)（通过 Remote Control 功能）或 [sing-box dashboard](https://github.com/SagerNet/sing-box-dashboard) 访问。
 
-服务器同时接受 [gRPC-Web](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) 请求,
-包括用于双向流方法的 [@improbable-eng/grpc-web](https://github.com/improbable-eng/grpc-web) WebSocket 传输。
+服务器同时接受 [gRPC-Web](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) 请求。
 
 可使用内置的 `sing-box api` 客户端查询该服务。对于运行中的 eBPF 入站，可通过
 `sing-box api ebpf` 查看运行时诊断；该命令不同于用于探测内核能力的
 `sing-box tools ebpf status`。运行时结果包含 attachment、恢复状态、UDP NAT、
-活动 program、map 占用和数据面失败计数；昂贵的 program/map 枚举仅在查询时执行。
+活动 program、map 占用和数据面失败计数。默认请求只返回轻量级运行状态；需要枚举
+program 和 map 时添加 `--deep`。这只会按请求检查可见的 sing-ebpf 所有资源，不是
+周期性健康检查。
 
 启用[实验性可观测性](/zh/configuration/experimental/observability/)后，专用的
 `/observability/v1` HTTP API 也会挂载到该监听器，并复用相同的 `secret` 和 TLS 配置。
@@ -84,8 +85,7 @@ API 密钥。
 
 默认使用工作目录下的 `dashboard`。
 
-如果目录为空，将下载仪表板，并在其中存放 `.etag` 文件以跳过未变更的更新。
-非空且不含 `.etag` 文件的目录将按原样提供，且不会自动更新。
+如果目录中包含非 sing-box 下载的文件，将按原样提供。
 
 ##### download_url
 
@@ -99,8 +99,6 @@ API 密钥。
 
 参阅 [HTTP 客户端字段](/zh/configuration/shared/http-client/)。
 
-当仪表板目录包含用户提供的文件时不使用。
-
 ##### update_interval
 
 仪表板的更新间隔。
@@ -109,4 +107,4 @@ API 密钥。
 
 #### tls
 
-TLS 配置,参阅 [TLS](/zh/configuration/shared/tls/#inbound)。
+TLS 配置,参阅 [TLS](/zh/configuration/shared/tls/#入站)。

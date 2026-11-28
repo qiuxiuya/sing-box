@@ -150,12 +150,12 @@ func writeRule(writer varbin.Writer, rule option.HeadlessRule, generateVersion u
 	switch rule.Type {
 	case C.RuleTypeDefault:
 		if rule.DefaultOptions.DomainMatchStrategy != option.DomainMatchStrategy(C.DomainMatchStrategyAsIS) {
-			return E.New("domain_match_strategy is not supported in binary rule-sets; use source format")
+			return E.New("domain_match_strategy requires a source rule-set")
 		}
 		return writeDefaultRule(writer, rule.DefaultOptions, generateVersion)
 	case C.RuleTypeLogical:
 		if rule.LogicalOptions.DomainMatchStrategy != option.DomainMatchStrategy(C.DomainMatchStrategyAsIS) {
-			return E.New("domain_match_strategy is not supported in binary rule-sets; use source format")
+			return E.New("domain_match_strategy requires a source rule-set")
 		}
 		return writeLogicalRule(writer, rule.LogicalOptions, generateVersion)
 	default:
@@ -310,6 +310,9 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
 }
 
 func writeDefaultRule(writer varbin.Writer, rule option.DefaultHeadlessRule, generateVersion uint8) error {
+	if rule.DomainIsECH {
+		return E.New("domain_is_ech is not supported in binary rule-sets; use source format")
+	}
 	err := binary.Write(writer, binary.BigEndian, uint8(0))
 	if err != nil {
 		return err

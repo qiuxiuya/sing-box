@@ -53,11 +53,15 @@ func (c *CacheFile) LoadDNSCache(transportName string, qName string, qType uint1
 }
 
 func (c *CacheFile) SaveDNSCache(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time) error {
+	return c.writeDNSCache(transportName, qName, qType, rawMessage, expireAt, c.batch)
+}
+
+func (c *CacheFile) writeDNSCache(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time, write func(func(*bbolt.Tx) error) error) error {
 	value := buf.Get(8 + len(rawMessage))
 	defer buf.Put(value)
 	binary.BigEndian.PutUint64(value[:8], uint64(expireAt.Unix()))
 	copy(value[8:], rawMessage)
-	return c.batch(func(tx *bbolt.Tx) error {
+	return write(func(tx *bbolt.Tx) error {
 		bucket, err := c.createBucket(tx, bucketDNSCache)
 		if err != nil {
 			return err
@@ -109,11 +113,8 @@ func (c *CacheFile) DeleteDNSCache(transportName string, qName string, qType uin
 }
 
 func (c *CacheFile) SaveDNSCacheAsync(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time, logger logger.Logger) {
-	saveKey := saveCacheKey{transportName, qName, qType}
-	if !c.queueDNSCacheSave(saveKey, rawMessage, expireAt) {
-		return
-	}
-	go c.flushPendingDNSCache(saveKey, logger)
+	c.queueDNSCacheSave(saveCacheKey{transportName, qName, qType}, rawMessage, expireAt)
+	c.wakeCacheWriter()
 }
 
 func (c *CacheFile) queueDNSCacheSave(saveKey saveCacheKey, rawMessage []byte, expireAt time.Time) bool {
@@ -131,7 +132,7 @@ func (c *CacheFile) queueDNSCacheSave(saveKey saveCacheKey, rawMessage []byte, e
 
 func (c *CacheFile) flushPendingDNSCache(saveKey saveCacheKey, logger logger.Logger) {
 	c.flushPendingDNSCacheWith(saveKey, logger, func(entry saveDNSCacheEntry) error {
-		return c.SaveDNSCache(saveKey.TransportName, saveKey.QuestionName, saveKey.QType, entry.rawMessage, entry.expireAt)
+		return c.writeDNSCache(saveKey.TransportName, saveKey.QuestionName, saveKey.QType, entry.rawMessage, entry.expireAt, c.update)
 	})
 }
 
@@ -174,6 +175,10 @@ func (c *CacheFile) flushPendingDNSCacheWith(saveKey saveCacheKey, logger logger
 }
 
 func (c *CacheFile) ClearDNSCache() error {
+	c.cacheWriteAccess.Lock()
+	defer c.cacheWriteAccess.Unlock()
+	c.saveDNSCacheFlushAccess.Lock()
+	defer c.saveDNSCacheFlushAccess.Unlock()
 	c.saveDNSCacheAccess.Lock()
 	clear(c.saveDNSCache)
 	c.saveDNSCacheAccess.Unlock()
@@ -266,6 +271,8 @@ func (c *CacheFile) cleanupDNSCache() {
 }
 
 func (c *CacheFile) clearRDRC() {
+	c.cacheWriteAccess.Lock()
+	defer c.cacheWriteAccess.Unlock()
 	c.saveRDRCAccess.Lock()
 	clear(c.saveRDRC)
 	c.saveRDRCAccess.Unlock()

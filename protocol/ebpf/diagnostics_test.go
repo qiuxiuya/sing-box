@@ -23,6 +23,20 @@ type captureLogger struct {
 	infoMessages  []string
 }
 
+func TestStructuredEBPFEventIsJSON(t *testing.T) {
+	message := ebpfStructuredEvent("tc_runtime", map[string]any{
+		"network": "tcp,udp",
+		"count":   2,
+	})
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(message), &decoded); err != nil {
+		t.Fatalf("structured event is not JSON: %v", err)
+	}
+	if decoded["event"] != "tc_runtime" || decoded["network"] != "tcp,udp" {
+		t.Fatalf("unexpected structured event: %v", decoded)
+	}
+}
+
 func (l *captureLogger) Trace(args ...any) {}
 func (l *captureLogger) Debug(args ...any) {
 	var builder strings.Builder
@@ -33,7 +47,15 @@ func (l *captureLogger) Debug(args ...any) {
 	}
 	l.debugMessages = append(l.debugMessages, builder.String())
 }
-func (l *captureLogger) Info(args ...any)  { l.infoMessages = append(l.infoMessages, "called") }
+func (l *captureLogger) Info(args ...any) {
+	var builder strings.Builder
+	for _, arg := range args {
+		if text, ok := arg.(string); ok {
+			builder.WriteString(text)
+		}
+	}
+	l.infoMessages = append(l.infoMessages, builder.String())
+}
 func (l *captureLogger) Warn(args ...any)  {}
 func (l *captureLogger) Error(args ...any) {}
 func (l *captureLogger) Fatal(args ...any) {}
@@ -53,7 +75,7 @@ func (l *captureLogger) PanicContext(context.Context, ...any) {}
 // the state that is not a failure at all: a data plane is configured but no
 // matching interface exists yet, so there is nothing to attach to.
 func TestDiagnosticsReportsWaitingForInterfaceWhenNothingIsAttachedYet(t *testing.T) {
-	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneTC}
+	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneSocketAssign}
 	diagnostics := inbound.Diagnostics()
 	if diagnostics.SchemaVersion != adapter.EBPFDiagnosticsSchemaVersion || diagnostics.ObservedAt.IsZero() {
 		t.Fatalf("diagnostics metadata = version %d at %v, want schema version %d and timestamp", diagnostics.SchemaVersion, diagnostics.ObservedAt, adapter.EBPFDiagnosticsSchemaVersion)
@@ -67,7 +89,7 @@ func TestDiagnosticsReportsWaitingForInterfaceWhenNothingIsAttachedYet(t *testin
 }
 
 func TestEBPFDiagnosticsUsesShortRequestDrivenCache(t *testing.T) {
-	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneTC}
+	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneSocketAssign}
 	first := inbound.EBPFDiagnostics()
 	second := inbound.EBPFDiagnostics()
 	if !first.ObservedAt.Equal(second.ObservedAt) {
@@ -97,6 +119,61 @@ func TestEBPFDiagnosticsIncludesEffectiveCgroupPaths(t *testing.T) {
 	}
 }
 
+func TestEBPFDiagnosticsPreservesSelfBypassPath(t *testing.T) {
+	reclaimLastAt := time.Unix(123, 0)
+	diagnostics := diagnosticsForAPI(EBPFDiagnostics{
+		LocalSelfBypassDecision:         "cgroup_tgid",
+		LocalSelfBypassProducer:         "userspace_control",
+		LocalSelfBypassVisibility:       "cookie_hash",
+		LocalSelfBypassCleanup:          "userspace_unregister",
+		LocalSelfBypassAttachment:       "bpf_link",
+		LocalSelfBypassReclaim:          "proc_fd_reclaim",
+		LocalSelfBypassFallbackReason:   "socket_release_unavailable",
+		LocalSelfBypassReclaimAttempts:  3,
+		LocalSelfBypassReclaimedSockets: 2,
+		LocalSelfBypassReclaimFailures:  1,
+		LocalSelfBypassReclaimLastAt:    &reclaimLastAt,
+		LocalSelfBypassStorageFailures:  4,
+		LocalSelfBypassCookieFallbacks:  5,
+	})
+	if diagnostics.LocalSelfBypassDecision != "cgroup_tgid" ||
+		diagnostics.LocalSelfBypassProducer != "userspace_control" ||
+		diagnostics.LocalSelfBypassVisibility != "cookie_hash" ||
+		diagnostics.LocalSelfBypassCleanup != "userspace_unregister" ||
+		diagnostics.LocalSelfBypassAttachment != "bpf_link" ||
+		diagnostics.LocalSelfBypassReclaim != "proc_fd_reclaim" ||
+		diagnostics.LocalSelfBypassFallbackReason != "socket_release_unavailable" ||
+		diagnostics.LocalSelfBypassReclaimAttempts != 3 ||
+		diagnostics.LocalSelfBypassReclaimedSockets != 2 ||
+		diagnostics.LocalSelfBypassReclaimFailures != 1 ||
+		diagnostics.LocalSelfBypassStorageFailures != 4 ||
+		diagnostics.LocalSelfBypassCookieFallbacks != 5 ||
+		diagnostics.LocalSelfBypassReclaimLastAt == nil || !diagnostics.LocalSelfBypassReclaimLastAt.Equal(reclaimLastAt) {
+		t.Fatalf("self-bypass diagnostics were not preserved: %+v", diagnostics)
+	}
+}
+
+func TestEBPFDiagnosticsPreservesUDPAdmissionCounters(t *testing.T) {
+	diagnostics := diagnosticsForAPI(EBPFDiagnostics{
+		UDPNAT: UDPNATDiagnostics{
+			RedirectAdmissionFailures:    1,
+			UDPTokenAdmissionFailures:    2,
+			UDPTokenReverseFailures:      3,
+			UDPPeerAdmissionFailures:     4,
+			TCPPeerAdmissionFailures:     5,
+			UDPRecoveryAdmissionFailures: 6,
+		},
+	})
+	if diagnostics.UDPNAT.RedirectAdmissionFailures != 1 ||
+		diagnostics.UDPNAT.UDPTokenAdmissionFailures != 2 ||
+		diagnostics.UDPNAT.UDPTokenReverseFailures != 3 ||
+		diagnostics.UDPNAT.UDPPeerAdmissionFailures != 4 ||
+		diagnostics.UDPNAT.TCPPeerAdmissionFailures != 5 ||
+		diagnostics.UDPNAT.UDPRecoveryAdmissionFailures != 6 {
+		t.Fatalf("UDP admission counters were not preserved: %+v", diagnostics.UDPNAT)
+	}
+}
+
 func TestEBPFDiagnosticsIncludesEffectiveTCState(t *testing.T) {
 	observedHealth := time.Unix(1700000000, 0)
 	observedReconcile := observedHealth.Add(time.Second)
@@ -110,6 +187,7 @@ func TestEBPFDiagnosticsIncludesEffectiveTCState(t *testing.T) {
 		TCRoutingMark:            1 << 29,
 		TCRoutingTable:           2022,
 		TCRoutingPriority:        10000,
+		TCRoutingSlot:            2,
 		TCAttachmentCount:        2,
 		TCRetiredAttachmentCount: 1,
 		TCRetiredDeliveryCount:   1,
@@ -119,10 +197,10 @@ func TestEBPFDiagnosticsIncludesEffectiveTCState(t *testing.T) {
 		TCLastReconcileAt:        &observedReconcile,
 		TCNetworkGeneration:      3,
 	})
-	if diagnostics.SchemaVersion != 7 || diagnostics.TCBackendMode != "socket_assign" ||
+	if diagnostics.SchemaVersion != adapter.EBPFDiagnosticsSchemaVersion || diagnostics.TCBackendMode != "socket_assign" ||
 		diagnostics.TCListenerLookupMode != "sockmap" || diagnostics.TCAttachmentMode != "tcx" ||
 		diagnostics.TCDeliveryInterfaceIndex != 42 || diagnostics.TCAttachmentCount != 2 ||
-		diagnostics.TCNetworkGeneration != 3 || diagnostics.TCLastHealthCheckAt == nil ||
+		diagnostics.TCNetworkGeneration != 3 || diagnostics.TCRoutingSlot != 2 || diagnostics.TCLastHealthCheckAt == nil ||
 		!diagnostics.TCLastHealthCheckAt.Equal(observedHealth) || diagnostics.TCLastReconcileAt == nil ||
 		!diagnostics.TCLastReconcileAt.Equal(observedReconcile) {
 		t.Fatalf("effective TC state was not propagated: %+v", diagnostics)
@@ -130,12 +208,57 @@ func TestEBPFDiagnosticsIncludesEffectiveTCState(t *testing.T) {
 }
 
 func TestEBPFDiagnosticsSchemaVersionIncludesEffectiveRuntimeFields(t *testing.T) {
-	if adapter.EBPFDiagnosticsSchemaVersion != 7 {
-		t.Fatalf("schema version = %d, want 7 after removing experimental pass counters", adapter.EBPFDiagnosticsSchemaVersion)
+	if adapter.EBPFDiagnosticsSchemaVersion != 27 {
+		t.Fatalf("schema version = %d, want 27 after cgroup recovery diagnostics update", adapter.EBPFDiagnosticsSchemaVersion)
 	}
 	diagnostics := diagnosticsForAPI(EBPFDiagnostics{SchemaVersion: adapter.EBPFDiagnosticsSchemaVersion, LocalCgroupAttachMode: "link_create"})
-	if diagnostics.SchemaVersion != 7 {
-		t.Fatalf("diagnostics schema version = %d, want 7", diagnostics.SchemaVersion)
+	if diagnostics.SchemaVersion != 27 {
+		t.Fatalf("diagnostics schema version = %d, want 27", diagnostics.SchemaVersion)
+	}
+}
+
+func TestDiagnosticsReportsWaitingSharedInterface(t *testing.T) {
+	inbound := &Inbound{
+		sharedEnabled: true,
+		sharedOptions: option.EBPFSharedOptions{Interface: []string{"wlan2", "rmnet0"}},
+	}
+	diagnostics := inbound.Diagnostics()
+	if diagnostics.State != EBPFDiagnosticsStateWaitingForInterface {
+		t.Fatalf("state = %s, want %s", diagnostics.State, EBPFDiagnosticsStateWaitingForInterface)
+	}
+	if len(diagnostics.WaitingRoles) != 1 || diagnostics.WaitingRoles[0] != "shared" {
+		t.Fatalf("waiting roles = %v, want [shared]", diagnostics.WaitingRoles)
+	}
+	if len(diagnostics.WaitingInterfaces) != 2 || diagnostics.WaitingInterfaces[0] != "wlan2" || diagnostics.WaitingInterfaces[1] != "rmnet0" {
+		t.Fatalf("waiting interfaces = %v, want [wlan2 rmnet0]", diagnostics.WaitingInterfaces)
+	}
+}
+
+func TestDiagnosticsDoesNotReportCgroupAsWaitingForInterface(t *testing.T) {
+	inbound := &Inbound{localEnabled: true, localDataPlane: "cgroup"}
+	diagnostics := inbound.Diagnostics()
+	if diagnostics.State != EBPFDiagnosticsStateNeedsAttention {
+		t.Fatalf("state = %s, want %s", diagnostics.State, EBPFDiagnosticsStateNeedsAttention)
+	}
+	if len(diagnostics.WaitingRoles) != 0 || len(diagnostics.WaitingInterfaces) != 0 {
+		t.Fatalf("cgroup diagnostics reported interface wait: roles=%v interfaces=%v", diagnostics.WaitingRoles, diagnostics.WaitingInterfaces)
+	}
+}
+
+func TestEBPFDiagnosticsExposePolicyEpochConvergence(t *testing.T) {
+	diagnostics := diagnosticsForAPI(EBPFDiagnostics{
+		PolicyEpoch: EBPFPolicyEpochDiagnostics{
+			LocalConfirmed:  7,
+			LocalExpected:   8,
+			SharedConfirmed: 4,
+			SharedExpected:  4,
+			Converged:       false,
+		},
+	})
+	if diagnostics.PolicyEpoch.LocalConfirmed != 7 || diagnostics.PolicyEpoch.LocalExpected != 8 ||
+		diagnostics.PolicyEpoch.SharedConfirmed != 4 || diagnostics.PolicyEpoch.SharedExpected != 4 ||
+		diagnostics.PolicyEpoch.Converged {
+		t.Fatalf("policy epoch was not propagated: %+v", diagnostics.PolicyEpoch)
 	}
 }
 
@@ -151,7 +274,7 @@ func TestKernelRuntimeForAPI(t *testing.T) {
 		MapOccupancy: commonEBPF.MapOccupancyReport{
 			Status: "unknown",
 			Maps: []commonEBPF.MapOccupancy{{
-				ID: 9, Name: "sb_shared_flows", Type: "LRUHash", MaxEntries: 4096,
+				ID: 9, Name: "sb_shared_flows", Category: "runtime", Type: "LRUHash", MaxEntries: 4096,
 				Entries: 3, Supported: true,
 			}},
 			Error: "map enumeration incomplete",
@@ -164,7 +287,8 @@ func TestKernelRuntimeForAPI(t *testing.T) {
 		t.Fatalf("unexpected programs: %+v", diagnostics.Programs)
 	}
 	if diagnostics.MapOccupancy.Status != "unknown" || diagnostics.MapOccupancy.Error != "map enumeration incomplete" ||
-		len(diagnostics.MapOccupancy.Maps) != 1 || diagnostics.MapOccupancy.Maps[0].Entries != 3 {
+		len(diagnostics.MapOccupancy.Maps) != 1 || diagnostics.MapOccupancy.Maps[0].Entries != 3 ||
+		diagnostics.MapOccupancy.Maps[0].Category != "runtime" {
 		t.Fatalf("unexpected map occupancy: %+v", diagnostics.MapOccupancy)
 	}
 }
@@ -173,7 +297,7 @@ func TestKernelRuntimeForAPI(t *testing.T) {
 // case: local TC configured and actually attached to an interface, nothing
 // failing, no rollback anomaly.
 func TestDiagnosticsReportsNormalWithAHealthyAttachment(t *testing.T) {
-	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneTC}
+	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneSocketAssign}
 	inbound.tcDataPlane = &testTCRuntime{
 		attachments: []commonEBPF.AttachmentInfo{{
 			InterfaceName:  "eth0",
@@ -356,7 +480,7 @@ func TestDiagnosticsUDPSessionCountIncludesSharedPacketRewriteClients(t *testing
 // distinctly from an ordinary in-progress recovery.
 func TestDiagnosticsReportsNeedsAttentionWhenBypassRuleSetIsInconsistent(t *testing.T) {
 	inbound := &Inbound{}
-	inbound.bypassRuleSetInconsistent = true
+	inbound.localBypassRules.inconsistent = true
 	diagnostics := inbound.Diagnostics()
 	if diagnostics.LocalBypassRuleSet.Consistent {
 		t.Fatal("LocalBypassRuleSet.Consistent = true, want false")
@@ -395,7 +519,7 @@ func TestDiagnosticsLastErrorIncludesSharedRewriteWarnings(t *testing.T) {
 // produces valid, complete JSON matching the struct's fields -- not just
 // that it doesn't panic.
 func TestDiagnosticsWriteJSONRoundTrips(t *testing.T) {
-	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneTC}
+	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneSocketAssign}
 	diagnostics := inbound.Diagnostics()
 	var buffer bytes.Buffer
 	if err := diagnostics.WriteJSON(&buffer); err != nil {
@@ -412,7 +536,7 @@ func TestDiagnosticsWriteJSONRoundTrips(t *testing.T) {
 
 // TestDiagnosticsWriteTextIncludesTheKeyFields covers the text-only fields.
 func TestDiagnosticsWriteTextIncludesTheKeyFields(t *testing.T) {
-	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneTC}
+	inbound := &Inbound{localEnabled: true, localDataPlane: localDataPlaneSocketAssign}
 	diagnostics := inbound.Diagnostics()
 	var buffer bytes.Buffer
 	if err := diagnostics.WriteText(&buffer); err != nil {
@@ -434,25 +558,38 @@ func TestDiagnosticsWriteTextIncludesTheKeyFields(t *testing.T) {
 			t.Fatalf("text output still reports removed counter %q; got:\n%s", unwanted, text)
 		}
 	}
+	if strings.Contains(text, "Cgroup UDP recovery:") {
+		t.Fatalf("non-cgroup text output includes cgroup recovery state; got:\n%s", text)
+	}
+	diagnostics.LocalDataPlane = localDataPlaneCgroup
+	diagnostics.CgroupRecoveryRingbufDrops = 2
+	diagnostics.CgroupRecoveryQueueOverflows = 3
+	buffer.Reset()
+	if err := diagnostics.WriteText(&buffer); err != nil {
+		t.Fatalf("WriteText cgroup: %v", err)
+	}
+	if !strings.Contains(buffer.String(), "Cgroup UDP recovery: kernel_ringbuf_drops=2 userspace_queue_overflows=3") {
+		t.Fatalf("cgroup text output did not distinguish recovery loss sources; got:\n%s", buffer.String())
+	}
 }
 
 // TestLogStartupSummaryNamesEachRequiredFact checks enabled paths, mounts,
-// waiting interfaces, and FakeIP coverage in the single Debug line.
+// waiting interfaces, and FakeIP coverage in the single Info line.
 func TestLogStartupSummaryNamesEachRequiredFact(t *testing.T) {
 	logger := &captureLogger{}
 	inbound := &Inbound{
 		localEnabled:    true,
-		localDataPlane:  localDataPlaneTC,
+		localDataPlane:  localDataPlaneSocketAssign,
 		fakeIPICMPReply: true,
 		logger:          logger,
 	}
 	inbound.logStartupSummary()
 
-	if len(logger.debugMessages) != 1 || len(logger.infoMessages) != 0 {
-		t.Fatalf("log calls: Debug=%d Info=%d, want Debug=1 Info=0", len(logger.debugMessages), len(logger.infoMessages))
+	if len(logger.debugMessages) != 0 || len(logger.infoMessages) != 1 {
+		t.Fatalf("log calls: Debug=%d Info=%d, want Debug=0 Info=1", len(logger.debugMessages), len(logger.infoMessages))
 	}
-	message := logger.debugMessages[0]
-	for _, want := range []string{"local=tc", "waiting_for_interface=[local]", "fakeip_icmp=[enabled, not yet covering any attachment]"} {
+	message := logger.infoMessages[0]
+	for _, want := range []string{`"event":"inbound_start"`, `"state":"waiting_for_interface"`, `"configured_paths":["local=socket_assign"]`, `"waiting_paths":["local"]`, `"fakeip_icmp":"enabled, not yet covering any attachment"`} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("summary %q missing %q", message, want)
 		}
@@ -467,7 +604,7 @@ func TestLogStartupSummaryReportsAnActualAttachmentAndItsFakeIPICMPCoverage(t *t
 	logger := &captureLogger{}
 	inbound := &Inbound{
 		localEnabled:    true,
-		localDataPlane:  localDataPlaneTC,
+		localDataPlane:  localDataPlaneSocketAssign,
 		fakeIPICMPReply: true,
 		logger:          logger,
 	}
@@ -481,11 +618,11 @@ func TestLogStartupSummaryReportsAnActualAttachmentAndItsFakeIPICMPCoverage(t *t
 	}
 	inbound.logStartupSummary()
 
-	if len(logger.debugMessages) != 1 || len(logger.infoMessages) != 0 {
-		t.Fatalf("log calls: Debug=%d Info=%d, want Debug=1 Info=0", len(logger.debugMessages), len(logger.infoMessages))
+	if len(logger.debugMessages) != 0 || len(logger.infoMessages) != 1 {
+		t.Fatalf("log calls: Debug=%d Info=%d, want Debug=0 Info=1", len(logger.debugMessages), len(logger.infoMessages))
 	}
-	message := logger.debugMessages[0]
-	for _, want := range []string{"mounts=[eth0(local,tcx)]", "waiting_for_interface=[none]", "fakeip_icmp=[eth0(local)]"} {
+	message := logger.infoMessages[0]
+	for _, want := range []string{`"active_attachments":[{"interface":"eth0"`, `"mechanism":"tcx"`, `"waiting_paths":[]`, `"fakeip_icmp":"eth0(local)"`} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("summary %q missing %q", message, want)
 		}

@@ -82,6 +82,7 @@ icon: material/new-box
         "domain_regex": [
           "^stun\\..+"
         ],
+        "domain_is_ech": true,
         "geosite": [
           "cn"
         ],
@@ -270,6 +271,14 @@ Match domain using keyword.
 
 Match domain using regular expression.
 
+#### domain_is_ech
+
+When set to true, matches after a TLS or QUIC ClientHello has been sniffed if it contains the ECH extension and its outer SNI matches the ECH public name learned for the original destination.
+
+Place rules that use this condition after a sniff action. The public name is learned from DNS HTTPS records when DNS reverse mapping or FakeIP is enabled. The outer SNI remains available as the sniffed hostname.
+
+This condition always uses the sniffed SNI. `domain_match_strategy` selects the hostname for the other domain conditions.
+
 #### geosite
 
 !!! failure "Deprecated in sing-box 1.8.0"
@@ -392,7 +401,7 @@ Match Clash mode.
 
 !!! quote ""
 
-    Only supported in graphical clients on Android and Apple platforms.
+    Only supported in graphical clients on Android and Apple platforms and in the Android core.
 
 Match network type.
 

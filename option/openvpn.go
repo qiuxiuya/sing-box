@@ -18,6 +18,10 @@ type OpenVPNEndpointOptions struct {
 	UDPNATMax           uint32                `json:"udp_nat_max,omitempty"`
 }
 
+func (o *OpenVPNEndpointOptions) TakeInnerDomainResolverOptions() *DomainResolveOptions {
+	return o.InnerDomainResolver
+}
+
 type OpenVPNClientEndpointOptions struct {
 	DialerOptions
 	ServerOptions
@@ -197,7 +201,7 @@ type OpenVPNPushOptions struct {
 }
 
 type OpenVPNPushDNSServerOptions struct {
-	Priority       int                        `json:"priority"`
+	Priority       int                        `json:"priority,omitempty"`
 	Addresses      badoption.Listable[string] `json:"addresses"`
 	ResolveDomains badoption.Listable[string] `json:"resolve_domains,omitempty"`
 	DNSSEC         string                     `json:"dnssec,omitempty" enum:"yes,optional,no"`

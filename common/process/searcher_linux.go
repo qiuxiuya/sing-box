@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -85,7 +86,10 @@ func (s *linuxSearcher) FindProcessInfoMode(ctx context.Context, network string,
 	}
 	completeProcessInfo(processInfo, s.packageManager)
 	if mode == LookupOwner && len(processInfo.AndroidPackageNames) > 0 {
-		processInfo.ProcessPath = s.processPathCache.cached(inode, uid)
+		processPath := s.processPathCache.cached(inode, uid)
+		if !C.IsAndroid || !strings.HasPrefix(processPath, "/system/bin/app_process") {
+			processInfo.ProcessPath = processPath
+		}
 		return processInfo, nil
 	}
 	processPath, err := s.processPathCache.find(ctx, inode, uid, mode == LookupFull)
@@ -95,9 +99,18 @@ func (s *linuxSearcher) FindProcessInfoMode(ctx context.Context, network string,
 		}
 		s.logger.DebugContext(ctx, "find process path: ", err)
 	} else {
-		processInfo.ProcessPath = processPath
+		processInfo.ProcessPath = filterProcessPath(processPath)
 	}
 	return processInfo, nil
+}
+
+// Android applications are forked from zygote, so their executable is
+// app_process and identifies no application.
+func filterProcessPath(processPath string) string {
+	if C.IsAndroid && strings.HasPrefix(processPath, "/system/bin/app_process") {
+		return ""
+	}
+	return processPath
 }
 
 // FindProcessInfoByPID resolves process metadata without scanning socket file
@@ -109,7 +122,7 @@ func FindProcessInfoByPID(processID uint32, userID uint32, packageManager tun.Pa
 	}
 	processPath, err := os.Readlink(filepath.Join(pathProc, strconv.FormatUint(uint64(processID), 10), "exe"))
 	if err == nil {
-		processInfo.ProcessPath = processPath
+		processInfo.ProcessPath = filterProcessPath(strings.TrimSuffix(processPath, " (deleted)"))
 	}
 	completeProcessInfo(processInfo, packageManager)
 	return processInfo, err
@@ -171,6 +184,7 @@ func buildProcessPaths(ctx context.Context, uid uint32) (map[uint32]string, erro
 			}
 			return nil, err
 		}
+		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		fds, err := os.ReadDir(fdPath)
 		if err != nil {
 			continue

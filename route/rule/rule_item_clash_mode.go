@@ -34,10 +34,14 @@ func (r *ClashModeItem) Match(metadata *adapter.InboundContext) bool {
 	if r.clashMode == nil {
 		return false
 	}
-	return common.Any(r.modes, func(mode string) bool { return strings.EqualFold(r.clashMode.Mode(), mode) })
+	currentMode := r.clashMode.Mode()
+	return common.Any(r.modes, func(mode string) bool { return strings.EqualFold(currentMode, mode) })
 }
 
 func (r *ClashModeItem) String() string {
+	if len(r.modes) == 0 {
+		return "clash_mode="
+	}
 	modeStr := r.modes[0]
 	if len(r.modes) > 1 {
 		modeStr = "[" + strings.Join(r.modes, ", ") + "]"

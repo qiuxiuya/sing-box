@@ -50,6 +50,10 @@ type OpenConnectEndpointOptions struct {
 	FormEntries                    []OpenConnectFormEntryOptions        `json:"form_entries,omitempty"`
 }
 
+func (o *OpenConnectEndpointOptions) TakeInnerDomainResolverOptions() *DomainResolveOptions {
+	return o.InnerDomainResolver
+}
+
 type OpenConnectTokenOptions struct {
 	Mode       string `json:"mode,omitempty" enum:"totp,hotp,stoken,oidc"`
 	Secret     string `json:"secret,omitempty"`

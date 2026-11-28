@@ -3,15 +3,53 @@
 package ebpf
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"strings"
 	"testing"
-
-	E "github.com/sagernet/sing/common/exceptions"
+	"time"
 
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 )
+
+type retrySharedRuntime struct {
+	testSharedKernelRuntime
+	attempts int
+}
+
+func (r *retrySharedRuntime) Close() error {
+	r.attempts++
+	if r.attempts == 1 {
+		return errors.New("injected detach failure")
+	}
+	r.closed = true
+	return nil
+}
+
+func TestSharedCloseRetainsRetryOwner(t *testing.T) {
+	i := &Inbound{ctx: context.Background(), udpTimeout: time.Minute}
+	i.udpNat = newUDPNATService(i, i.preparePacketConnection, time.Minute)
+	s := newSharedRewrite(i, option.EBPFSharedOptions{})
+	r := &retrySharedRuntime{}
+	s.setDataPlane(r)
+	i.setSharedRewrite(s)
+	t.Cleanup(func() { _ = i.Close() })
+	if err := i.Close(); err == nil {
+		t.Fatal("injected failure was not propagated")
+	}
+	if i.sharedRewriteInstance() != s {
+		t.Fatal("lost retry owner")
+	}
+	if err := i.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.attempts != 2 || !r.closed || i.sharedRewriteInstance() != nil {
+		t.Fatalf("cleanup did not retry: attempts=%d closed=%v", r.attempts, r.closed)
+	}
+}
 
 func TestNeedsLPMPolicyUsesCompiledEntries(t *testing.T) {
 	inbound := &Inbound{
@@ -37,6 +75,35 @@ func TestNeedsLPMPolicyUsesCompiledEntries(t *testing.T) {
 	inbound.sharedOptions.IncludeSourceCIDR = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	if !inbound.needsLPMPolicy() {
 		t.Fatal("a shared source CIDR requires an LPM trie update")
+	}
+}
+
+func TestNeedsLPMPolicySkipsRedundantFakeIPForceIntercept(t *testing.T) {
+	inbound := &Inbound{
+		localEnabled:        true,
+		localDataPlane:      localDataPlaneCgroup,
+		sharedEnabled:       true,
+		sharedDataPlane:     sharedDataPlanePacketRewrite,
+		localDNSMode:        dnsModeHijack,
+		sharedDNSMode:       dnsModeHijack,
+		fakeIPIPv4Prefix:    netip.MustParsePrefix("198.18.0.0/15"),
+		fakeIPIPv6Prefix:    netip.MustParsePrefix("fc00::/18"),
+		localPolicy:         localUIDPolicy{BypassPrivateAddress: false},
+		sharedBypassPrivate: false,
+	}
+	if inbound.needsLPMPolicy() {
+		t.Fatal("default intercept policy must not require a FakeIP LPM update")
+	}
+	if ipv4, ipv6 := inbound.fakeIPPrefixesForScope(false); ipv4.IsValid() || ipv6.IsValid() {
+		t.Fatalf("local FakeIP force prefixes were not omitted: %v, %v", ipv4, ipv6)
+	}
+	if ipv4, ipv6 := inbound.fakeIPPrefixesForScope(true); ipv4.IsValid() || ipv6.IsValid() {
+		t.Fatalf("shared FakeIP force prefixes were not omitted: %v, %v", ipv4, ipv6)
+	}
+
+	inbound.localPolicy.ExcludeUID = []uidRange{{Start: 1000, End: 1000}}
+	if !inbound.needsLPMPolicy() || !inbound.fakeIPForceInterceptRequired(false) {
+		t.Fatal("a local UID pass exception must retain FakeIP force interception")
 	}
 }
 
@@ -201,7 +268,6 @@ func (r *retryTestTCRuntime) Backend() *commonEBPF.TCBackend { return nil }
 func (r *retryTestTCRuntime) NetworkInfo() commonEBPF.TCNetworkInfo {
 	return commonEBPF.TCNetworkInfo{}
 }
-
 func (r *retryTestTCRuntime) TCDiagnostics() commonEBPF.TCDiagnostics {
 	return commonEBPF.TCDiagnostics{}
 }

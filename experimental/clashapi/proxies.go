@@ -3,6 +3,7 @@ package clashapi
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,14 +71,18 @@ func proxyInfo(server *Server, detour adapter.Outbound) *badjson.JSONObject {
 	info.Put("type", clashType)
 	info.Put("name", detour.Tag())
 	info.Put("udp", common.Contains(detour.Network(), N.NetworkUDP))
-	delayHistory := server.urlTestHistory.LoadURLTestHistory(group.RealTag(server.outbound, detour))
+	delayHistory := server.urlTestHistory.LoadURLTestHistory(group.RealTag(detour, N.NetworkTCP))
 	if delayHistory != nil {
 		info.Put("history", []*adapter.URLTestHistory{delayHistory})
 	} else {
 		info.Put("history", []*adapter.URLTestHistory{})
 	}
 	if group, isGroup := detour.(adapter.OutboundGroup); isGroup {
-		info.Put("now", group.Now())
+		var now string
+		if selected := group.Selected(N.NetworkTCP); selected != nil {
+			now = selected.Tag()
+		}
+		info.Put("now", now)
 		info.Put("all", group.All())
 	}
 	return &info
@@ -121,6 +126,8 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 			"now":     defaultTag,
 		})
 
+		hasCompatible := false
+		needCompatible := defaultTag == "Compatible"
 		for i, detour := range outbounds {
 			var tag string
 			if detour.Tag() == "" {
@@ -128,7 +135,20 @@ func getProxies(server *Server) func(w http.ResponseWriter, r *http.Request) {
 			} else {
 				tag = detour.Tag()
 			}
+			if tag == "Compatible" {
+				hasCompatible = true
+			}
+			if group, isGroup := detour.(adapter.OutboundGroup); isGroup {
+				if slices.Contains(group.All(), "Compatible") {
+					needCompatible = true
+				}
+			}
 			proxyMap.Put(tag, proxyInfo(server, detour))
+		}
+		if needCompatible && !hasCompatible {
+			if compatible, loaded := server.outbound.Outbound("Compatible"); loaded {
+				proxyMap.Put(compatible.Tag(), proxyInfo(server, compatible))
+			}
 		}
 		var responseMap badjson.JSONObject
 		responseMap.Put("proxies", &proxyMap)
@@ -193,7 +213,7 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 		if !loaded {
 			continue
 		}
-		if group.RealTag(outboundManager, member) == tag {
+		if group.RealTag(member, N.NetworkTCP) == tag {
 			return true
 		}
 		memberGroup, isGroup := member.(adapter.OutboundGroup)
@@ -227,8 +247,11 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		defer cancel()
 
 		delay, err := urltest.URLTest(ctx, url, proxy)
+		if r.Context().Err() != nil {
+			return
+		}
 		defer func() {
-			realTag := group.RealTag(server.outbound, proxy)
+			realTag := group.RealTag(proxy, N.NetworkTCP)
 			if err != nil {
 				server.urlTestHistory.DeleteURLTestHistory(realTag)
 			} else {

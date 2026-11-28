@@ -9,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 
+	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/udpio"
@@ -20,8 +21,6 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 )
 
 type internalListenerHandler interface {
@@ -35,17 +34,31 @@ func (i *Inbound) newInternalListener(
 	ipv6Listener bool,
 	port uint16,
 ) *listener.Listener {
+	return i.newInternalListenerInNamespace(handler, network, ipv6Listener, port, "")
+}
+
+func (i *Inbound) newInternalListenerInNamespace(handler internalListenerHandler, network string, ipv6Listener bool, port uint16, namespace string) *listener.Listener {
 	listenAddress := netip.IPv4Unspecified()
 	if ipv6Listener {
 		listenAddress = netip.IPv6Unspecified()
+	}
+	if namespace != "" && network == N.NetworkUDP {
+		listenAddress = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		if ipv6Listener {
+			listenAddress = netip.IPv6Loopback()
+		}
 	}
 	return listener.New(listener.Options{
 		Context: i.ctx,
 		Logger:  i.logger,
 		Network: []string{network},
 		Listen: option.ListenOptions{
+			NetNs:      namespace,
 			Listen:     common.Ptr(badoption.Addr(listenAddress)),
 			ListenPort: port,
+			// Keep the same explicit opt-in semantics as other inbound
+			// listeners; the value comes from ebpf.udp_fragment.
+			UDPFragmentDefault: i.udpFragment,
 		},
 		ConnectionHandler:   handler,
 		OOBPacketHandler:    handler,
@@ -63,12 +76,24 @@ func (i *Inbound) newListener(network string, ipv6Listener bool, port uint16) *l
 }
 
 func (i *Inbound) startTCListeners() error {
-	return i.listeners.start(
+	i.tcNamespaceAccess.Lock()
+	defer i.tcNamespaceAccess.Unlock()
+	if i.tcNamespace == nil {
+		var err error
+		i.tcNamespace, err = newTCNamespace()
+		if err != nil {
+			return err
+		}
+	}
+	return i.tcListeners.start(
 		i.enableTCP,
 		i.enableUDP,
 		true,
-		i.localIPv6 || i.sharedIPv6,
-		i.newListener,
+		i.socketAssignIPv6Enabled(),
+		func(network string, ipv6 bool, port uint16) *listener.Listener {
+			return i.newInternalListenerInNamespace(tcListenerHandler{i}, network, ipv6, port, i.tcNamespace.Path())
+		},
+		i.registerListenerSocket,
 	)
 }
 
@@ -89,6 +114,7 @@ func (s *internalListenerSet) start(
 	enableIPv4 bool,
 	enableIPv6 bool,
 	newListener func(network string, ipv6 bool, port uint16) *listener.Listener,
+	register ...func(*listener.Listener) error,
 ) error {
 	s.access.Lock()
 	defer s.access.Unlock()
@@ -123,6 +149,11 @@ func (s *internalListenerSet) start(
 		if err := current.Start(); err != nil {
 			return err
 		}
+		if len(register) > 0 && register[0] != nil {
+			if err := register[0](current); err != nil {
+				return E.Errors(err, common.Close(current))
+			}
+		}
 		if spec.network == N.NetworkUDP {
 			batchWriter, created := udpio.NewOOBPacketBatchWriter(current.UDPConn(), spec.ipv6)
 			if created {
@@ -153,6 +184,10 @@ func (s *internalListenerSet) start(
 }
 
 func (s *internalListenerSet) close() error {
+	return s.closeWithCleanup(nil)
+}
+
+func (s *internalListenerSet) closeWithCleanup(cleanup func(*listener.Listener) error) error {
 	s.access.Lock()
 	defer s.access.Unlock()
 	listeners := []*listener.Listener{s.tcp4, s.tcp6, s.udp4, s.udp6}
@@ -166,6 +201,9 @@ func (s *internalListenerSet) close() error {
 	var closeErr error
 	for _, current := range listeners {
 		if current != nil {
+			if cleanup != nil {
+				closeErr = E.Errors(closeErr, cleanup(current))
+			}
 			closeErr = E.Errors(closeErr, common.Close(current))
 		}
 	}
@@ -255,22 +293,19 @@ func (s *internalListenerSet) writeUDPBatch(
 	}
 	s.access.RLock()
 	defer s.access.RUnlock()
-	type packetGroup struct {
-		buffers      []*buf.Buffer
-		packetInfos  [][]byte
-		destinations []M.Socksaddr
-	}
-	var ipv4Group, ipv6Group packetGroup
+	scratch := acquireUDPListenerBatch()
+	defer releaseUDPListenerBatch(scratch)
+	clientDestination := M.SocksaddrFromNetIP(client)
 	for index, source := range sources {
-		group := &ipv4Group
+		group := &scratch.ipv4
 		if source.Is6() {
-			group = &ipv6Group
+			group = &scratch.ipv6
 		}
 		group.buffers = append(group.buffers, buffers[index])
 		group.packetInfos = append(group.packetInfos, packetInfos[index])
-		group.destinations = append(group.destinations, M.SocksaddrFromNetIP(client))
+		group.destinations = append(group.destinations, clientDestination)
 	}
-	writeGroup := func(group packetGroup, current *listener.Listener, batchWriter udpio.OOBPacketBatchWriter) error {
+	writeGroup := func(group *udpListenerBatchGroup, current *listener.Listener, batchWriter udpio.OOBPacketBatchWriter) error {
 		if len(group.buffers) == 0 {
 			return nil
 		}
@@ -289,11 +324,11 @@ func (s *internalListenerSet) writeUDPBatch(
 		}
 		return nil
 	}
-	if err := writeGroup(ipv4Group, s.udp4, s.udp4Batch); err != nil {
-		buf.ReleaseMulti(ipv6Group.buffers)
+	if err := writeGroup(&scratch.ipv4, s.udp4, s.udp4Batch); err != nil {
+		buf.ReleaseMulti(scratch.ipv6.buffers)
 		return err
 	}
-	return writeGroup(ipv6Group, s.udp6, s.udp6Batch)
+	return writeGroup(&scratch.ipv6, s.udp6, s.udp6Batch)
 }
 
 func (s *internalListenerSet) String() string {

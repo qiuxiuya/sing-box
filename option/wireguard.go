@@ -24,6 +24,10 @@ type WireGuardEndpointOptions struct {
 	DialerOptions
 }
 
+func (o *WireGuardEndpointOptions) TakeInnerDomainResolverOptions() *DomainResolveOptions {
+	return o.InnerDomainResolver
+}
+
 type WireGuardPeer struct {
 	Address                     string                           `json:"address,omitempty"`
 	Port                        uint16                           `json:"port,omitempty"`

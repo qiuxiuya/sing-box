@@ -9,7 +9,11 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 
 	mDNS "github.com/miekg/dns"
@@ -66,7 +70,9 @@ func TestHTTPSRequestMethods(t *testing.T) {
 			require.NoError(t, err)
 			transport := NewHTTPSRaw(dns.TransportAdapter{}, nil, nil, destination, method, http.Header{}, M.Socksaddr{}, nil)
 			transport.transport.httpTransport = http.DefaultTransport.(*http.Transport).Clone()
-			defer transport.Close()
+			scope := adapter.NewScope(context.Background(), logger.NOP())
+			require.NoError(t, transport.Start(adapter.StartStateStart, scope))
+			defer scope.Close()
 			message := new(mDNS.Msg).SetQuestion("example.com.", mDNS.TypeA)
 			response, err := transport.exchange(context.Background(), message)
 			require.NoError(t, err)
@@ -74,4 +80,34 @@ func TestHTTPSRequestMethods(t *testing.T) {
 			require.Equal(t, "token=keep", destination.RawQuery)
 		})
 	}
+}
+
+func TestNewHTTPSPathQueryPreserved(t *testing.T) {
+	var opts option.RemoteHTTPSDNSServerOptions
+	opts.Server = "127.0.0.1"
+	opts.ServerPort = 443
+	opts.Path = "/dns-query?token=keep"
+	opts.Method = http.MethodGet
+	opts.TLS = &option.OutboundTLSOptions{
+		Enabled:    true,
+		ServerName: "dns.example.com",
+	}
+	created, err := NewHTTPS(context.Background(), log.NewNOPFactory().NewLogger("dns"), "doh", opts)
+	require.NoError(t, err)
+	httpsTransport := created.(*HTTPSTransport)
+	require.Equal(t, "/dns-query", httpsTransport.destination.Path)
+	require.Equal(t, "token=keep", httpsTransport.destination.RawQuery)
+	require.Equal(t, "https://dns.example.com/dns-query?token=keep", httpsTransport.destination.String())
+
+	badOpts := opts
+	badOpts.Path = "/dns-query?token=%ZZ"
+	_, err = NewHTTPS(context.Background(), log.NewNOPFactory().NewLogger("dns"), "doh-bad", badOpts)
+	require.Error(t, err)
+
+	postOpts := opts
+	postOpts.Method = http.MethodPost
+	postOpts.Path = "/dns-query?token=a;b"
+	postCreated, err := NewHTTPS(context.Background(), log.NewNOPFactory().NewLogger("dns"), "doh-post", postOpts)
+	require.NoError(t, err)
+	require.Equal(t, "token=a;b", postCreated.(*HTTPSTransport).destination.RawQuery)
 }

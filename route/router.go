@@ -4,6 +4,9 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,45 +31,50 @@ import (
 var _ adapter.Router = (*Router)(nil)
 
 type Router struct {
-	ctx               context.Context
-	logger            log.ContextLogger
-	inbound           adapter.InboundManager
-	outbound          adapter.OutboundManager
-	dns               adapter.DNSRouter
-	dnsTransport      adapter.DNSTransportManager
-	connection        adapter.ConnectionManager
-	network           adapter.NetworkManager
-	httpClientManager adapter.HTTPClientManager
-	rules             []adapter.Rule
-	ruleByUUID        map[string]adapter.Rule
-	needFindProcess   bool
-	needFindNeighbor  bool
-	leaseFiles        []string
-	ruleSets          []adapter.RuleSet
-	ruleSetMap        map[string]adapter.RuleSet
-	ruleSetUpdater    *R.RuleSetUpdater
-	processSearcher   process.Searcher
-	processCache      *freelru.Cache[processCacheKey, processCacheEntry]
-	neighborResolver  adapter.NeighborResolver
-	pauseManager      pause.Manager
-	trackers          []adapter.ConnectionTracker
-	platformInterface adapter.PlatformInterface
-	started           bool
+	ctx                          context.Context
+	logger                       log.ContextLogger
+	inbound                      adapter.InboundManager
+	outbound                     adapter.OutboundManager
+	provider                     adapter.ProviderManager
+	dns                          adapter.DNSRouter
+	dnsTransport                 adapter.DNSTransportManager
+	connection                   adapter.ConnectionManager
+	network                      adapter.NetworkManager
+	httpClientManager            adapter.HTTPClientManager
+	rules                        []adapter.Rule
+	ruleByUUID                   map[string]adapter.Rule
+	needFindProcess              bool
+	ruleSetNeedFindProcess       atomic.Bool
+	ruleSetNeedFindProcessAccess sync.Mutex
+	hasUpdatableRuleSet          bool
+	needFindNeighbor             bool
+	leaseFiles                   []string
+	ruleSets                     []adapter.RuleSet
+	ruleSetMap                   map[string]adapter.RuleSet
+	ruleSetUpdater               *R.RuleSetUpdater
+	processSearcher              process.Searcher
+	processCache                 *freelru.Cache[processCacheKey, processCacheEntry]
+	neighborResolver             adapter.NeighborResolver
+	pauseManager                 pause.Manager
+	trackers                     []adapter.ConnectionTracker
+	platformInterface            adapter.PlatformInterface
 
 	processLookupMode      process.LookupMode
 	processCacheGeneration atomic.Uint64
 
-	quicSniffCache             *expiringmap.Map[quicSniffCacheKey, string]
+	quicSniffCache             *expiringmap.Map[quicSniffCacheKey, quicSniffResult]
 	defaultDomainMatchStrategy C.DomainMatchStrategy
 	reloadChan                 chan<- struct{}
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions, reloadChan chan<- struct{}) *Router {
+	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	return &Router{
 		ctx:               ctx,
 		logger:            logFactory.NewLogger("router"),
 		inbound:           service.FromContext[adapter.InboundManager](ctx),
 		outbound:          service.FromContext[adapter.OutboundManager](ctx),
+		provider:          service.FromContext[adapter.ProviderManager](ctx),
 		dns:               service.FromContext[adapter.DNSRouter](ctx),
 		dnsTransport:      service.FromContext[adapter.DNSTransportManager](ctx),
 		connection:        service.FromContext[adapter.ConnectionManager](ctx),
@@ -75,13 +83,12 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 		rules:             make([]adapter.Rule, 0, len(options.Rules)),
 		ruleByUUID:        make(map[string]adapter.Rule),
 		ruleSetMap:        make(map[string]adapter.RuleSet),
-		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess,
+		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess || C.IsAndroid && platformInterface != nil,
 		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
 		leaseFiles:        options.DHCPLeaseFiles,
 		pauseManager:      service.FromContext[pause.Manager](ctx),
-		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
+		platformInterface: platformInterface,
 
-		quicSniffCache:             expiringmap.New[quicSniffCacheKey, string](quicSniffCacheTTL),
 		defaultDomainMatchStrategy: C.DomainMatchStrategy(options.DefaultDomainMatchStrategy),
 		reloadChan:                 reloadChan,
 	}
@@ -96,7 +103,7 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 		if err != nil {
 			return E.Cause(err, "parse rule[", i, "]")
 		}
-		rule, err := R.NewRule(r.ctx, r.logger, options, false)
+		rule, err := R.NewRule(r.ctx, r.logger, options, true)
 		if err != nil {
 			return E.Cause(err, "parse rule[", i, "]")
 		}
@@ -115,15 +122,77 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 			}
 			r.ruleSets = append(r.ruleSets, ruleSet)
 			r.ruleSetMap[tag] = ruleSet
+			if options.Type != C.RuleSetTypeInline {
+				r.hasUpdatableRuleSet = true
+			}
 		}
 	}
 	return nil
 }
 
-func (r *Router) Start(stage adapter.StartStage) error {
+func (r *Router) ValidateRuleActions() error {
+	return r.validateRuleActions(true)
+}
+
+func (r *Router) ValidateDeferredRuleActions() error {
+	return r.validateRuleActions(false)
+}
+
+func (r *Router) validateRuleActions(deferDynamicProviders bool) error {
+	for i, rule := range r.rules {
+		var outboundTag, serverTag string
+		switch action := rule.Action().(type) {
+		case *R.RuleActionRoute:
+			outboundTag = action.Outbound
+		case *R.RuleActionBypass:
+			outboundTag = action.Outbound
+		case *R.RuleActionResolve:
+			serverTag = action.Server
+		}
+		if outboundTag != "" {
+			if _, loaded := r.outbound.Outbound(outboundTag); !loaded {
+				if !deferDynamicProviders || !r.isDeferredProviderOutbound(outboundTag) {
+					return E.New("rule[", i, "]: outbound not found: ", outboundTag)
+				}
+			}
+		}
+		if serverTag != "" {
+			if _, loaded := r.dnsTransport.Transport(serverTag); !loaded {
+				return E.New("rule[", i, "]: DNS server not found: ", serverTag)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Router) isDeferredProviderOutbound(tag string) bool {
+	if r.provider == nil {
+		return false
+	}
+	for _, provider := range r.provider.Providers() {
+		switch provider.Type() {
+		case C.ProviderTypeLocal, C.ProviderTypeRemote:
+			prefix := provider.Tag() + "/"
+			if strings.HasPrefix(tag, prefix) && len(tag) > len(prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
 	case adapter.StartStateInitialize:
+		r.quicSniffCache = expiringmap.New[quicSniffCacheKey, quicSniffResult](quicSniffCacheTTL)
+		scope.Add(func() error {
+			r.quicSniffCache.Close()
+			return nil
+		})
+		for _, ruleSet := range r.ruleSets {
+			scope.Add(ruleSet.Close)
+		}
 		if r.needFindNeighbor {
 			if r.platformInterface != nil && r.platformInterface.UsePlatformNeighborResolver() {
 				monitor.Start("initialize neighbor resolver")
@@ -134,6 +203,7 @@ func (r *Router) Start(stage adapter.StartStage) error {
 					r.logger.Error(E.Cause(err, "start neighbor resolver"))
 				} else {
 					r.neighborResolver = resolver
+					scope.Add(resolver.Close)
 				}
 			} else {
 				monitor.Start("initialize neighbor resolver")
@@ -149,6 +219,7 @@ func (r *Router) Start(stage adapter.StartStage) error {
 						r.logger.Error(E.Cause(err, "start neighbor resolver"))
 					} else {
 						r.neighborResolver = resolver
+						scope.Add(resolver.Close)
 					}
 				}
 			}
@@ -181,19 +252,20 @@ func (r *Router) Start(stage adapter.StartStage) error {
 			startContext.Close()
 		}
 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.ruleSets)
-		r.network.Initialize(r.ruleSets)
-		needFindProcess := r.needFindProcess
+		if r.ruleSetUpdater != nil {
+			scope.Add(r.ruleSetUpdater.Close)
+		}
 		for _, ruleSet := range r.ruleSets {
-			metadata := ruleSet.Metadata()
-			if metadata.ContainsProcessRule {
-				needFindProcess = true
-			}
+			ruleSet.RegisterCallback(func(adapter.RuleSet) {
+				r.updateRuleSetNeedFindProcess()
+				if updater, ok := r.network.(interface{ UpdateRuleSets([]adapter.RuleSet) }); ok {
+					updater.UpdateRuleSets(r.ruleSets)
+				}
+			})
 		}
-		if C.IsAndroid && r.platformInterface != nil {
-			needFindProcess = true
-		}
-		r.needFindProcess = needFindProcess
-		if needFindProcess {
+		r.network.Initialize(r.ruleSets)
+		r.updateRuleSetNeedFindProcess()
+		if r.NeedFindProcess() || r.hasUpdatableRuleSet {
 			if r.platformInterface != nil && r.platformInterface.UsePlatformConnectionOwnerFinder() {
 				r.processSearcher = newPlatformSearcher(r.platformInterface)
 			} else {
@@ -216,12 +288,13 @@ func (r *Router) Start(stage adapter.StartStage) error {
 			}
 		}
 		if r.processSearcher != nil {
+			scope.Add(r.processSearcher.Close)
 			processCache := common.Must1(freelru.New[processCacheKey, processCacheEntry](256, maphash.NewHasher[processCacheKey]().Hash32, true))
 			processCache.SetLifetime(200 * time.Millisecond)
 			r.processCache = processCache
 		}
-	case adapter.StartStatePostStart:
 		for i, rule := range r.rules {
+			scope.Add(rule.Close)
 			monitor.Start("initialize rule[", i, "]")
 			err := rule.Start()
 			monitor.Finish()
@@ -229,10 +302,10 @@ func (r *Router) Start(stage adapter.StartStage) error {
 				return E.Cause(err, "initialize rule[", i, "]")
 			}
 		}
+	case adapter.StartStatePostStart:
 		if r.ruleSetUpdater != nil {
 			r.ruleSetUpdater.Start()
 		}
-		r.started = true
 		return nil
 	case adapter.StartStateStarted:
 		for _, ruleSet := range r.ruleSets {
@@ -243,51 +316,7 @@ func (r *Router) Start(stage adapter.StartStage) error {
 	return nil
 }
 
-func (r *Router) Close() error {
-	r.quicSniffCache.Close()
-	monitor := taskmonitor.New(r.logger, C.StopTimeout)
-	var err error
-	if r.neighborResolver != nil {
-		monitor.Start("close neighbor resolver")
-		err = E.Append(err, r.neighborResolver.Close(), func(closeErr error) error {
-			return E.Cause(closeErr, "close neighbor resolver")
-		})
-		monitor.Finish()
-	}
-	for i, rule := range r.rules {
-		monitor.Start("close rule[", i, "]")
-		err = E.Append(err, rule.Close(), func(err error) error {
-			return E.Cause(err, "close rule[", i, "]")
-		})
-		monitor.Finish()
-	}
-	if r.ruleSetUpdater != nil {
-		monitor.Start("close rule-set updater")
-		err = E.Append(err, r.ruleSetUpdater.Close(), func(err error) error {
-			return E.Cause(err, "close rule-set updater")
-		})
-		monitor.Finish()
-	}
-	for i, ruleSet := range r.ruleSets {
-		monitor.Start("close rule-set[", i, "]")
-		err = E.Append(err, ruleSet.Close(), func(err error) error {
-			return E.Cause(err, "close rule-set[", i, "]")
-		})
-		monitor.Finish()
-	}
-	if r.processSearcher != nil {
-		monitor.Start("close process searcher")
-		err = E.Append(err, r.processSearcher.Close(), func(err error) error {
-			return E.Cause(err, "close process searcher")
-		})
-		monitor.Finish()
-	}
-	return err
-}
-
-func (r *Router) RuleSets() []adapter.RuleSet {
-	return r.ruleSets
-}
+func (r *Router) RuleSets() []adapter.RuleSet { return r.ruleSets }
 
 func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
 	ruleSet, loaded := r.ruleSetMap[tag]
@@ -303,7 +332,15 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 }
 
 func (r *Router) NeedFindProcess() bool {
-	return r.needFindProcess
+	return r.needFindProcess || r.ruleSetNeedFindProcess.Load()
+}
+
+func (r *Router) updateRuleSetNeedFindProcess() {
+	r.ruleSetNeedFindProcessAccess.Lock()
+	defer r.ruleSetNeedFindProcessAccess.Unlock()
+	r.ruleSetNeedFindProcess.Store(slices.ContainsFunc(r.ruleSets, func(ruleSet adapter.RuleSet) bool {
+		return ruleSet.Metadata().ContainsProcessRule
+	}))
 }
 
 func (r *Router) NeedFindNeighbor() bool {
@@ -328,36 +365,44 @@ func (r *Router) ResetNetwork() {
 
 const quicSniffCacheTTL = 5 * time.Minute
 
-type quicSniffCacheKey struct {
-	source      M.Socksaddr
-	destination M.Socksaddr
-}
-
-func (r *Router) cacheQUICSniff(source, destination M.Socksaddr, sniffHost string) {
-	r.quicSniffCache.Store(quicSniffCacheKey{source, destination}, sniffHost)
-}
-
-func (r *Router) lookupQUICSniff(source, destination M.Socksaddr) (string, bool) {
-	return r.quicSniffCache.LoadAndRefresh(quicSniffCacheKey{source, destination})
-}
-
-func (r *Router) refreshQUICSniff(source, destination M.Socksaddr, sniffHost string) {
-	r.quicSniffCache.StoreIf(quicSniffCacheKey{source, destination}, sniffHost, func(current string, loaded bool) bool {
-		return !loaded || current == sniffHost
-	})
-}
-
 func (r *Router) processQUICSniff(ctx context.Context, metadata *adapter.InboundContext) {
 	if metadata.Protocol != C.ProtocolQUIC {
 		return
 	}
 	metadata.SniffDestination = metadata.Destination
 	if metadata.SniffHost != "" {
-		r.cacheQUICSniff(metadata.Source, metadata.SniffDestination, metadata.SniffHost)
-	} else if sniffHost, loaded := r.lookupQUICSniff(metadata.Source, metadata.SniffDestination); loaded {
-		metadata.SniffHost = sniffHost
-		r.logger.DebugContext(ctx, "restored QUIC SNI from cache: ", sniffHost)
+		r.cacheQUICSniff(metadata.Source, metadata.SniffDestination, quicSniffResult{
+			host: metadata.SniffHost, hasECHExtension: metadata.SniffHasECHExtension,
+		})
+	} else if result, loaded := r.lookupQUICSniff(metadata.Source, metadata.SniffDestination); loaded {
+		metadata.SniffHost = result.host
+		metadata.SniffHasECHExtension = result.hasECHExtension
+		r.logger.DebugContext(ctx, "restored QUIC SNI from cache: ", result.host)
 	}
+}
+
+type quicSniffCacheKey struct {
+	source      M.Socksaddr
+	destination M.Socksaddr
+}
+
+type quicSniffResult struct {
+	host            string
+	hasECHExtension bool
+}
+
+func (r *Router) cacheQUICSniff(source, destination M.Socksaddr, result quicSniffResult) {
+	r.quicSniffCache.Store(quicSniffCacheKey{source, destination}, result)
+}
+
+func (r *Router) lookupQUICSniff(source, destination M.Socksaddr) (quicSniffResult, bool) {
+	return r.quicSniffCache.LoadAndRefresh(quicSniffCacheKey{source, destination})
+}
+
+func (r *Router) refreshQUICSniff(source, destination M.Socksaddr, result quicSniffResult) {
+	r.quicSniffCache.StoreIf(quicSniffCacheKey{source, destination}, result, func(current quicSniffResult, loaded bool) bool {
+		return !loaded || current == result
+	})
 }
 
 func (r *Router) DefaultDomainMatchStrategy() C.DomainMatchStrategy {

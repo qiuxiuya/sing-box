@@ -10,11 +10,10 @@ import (
 	"strconv"
 	"strings"
 
+	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
-
-	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 )
 
 func normalizeEnablement(localOption, sharedOption *bool) (bool, bool, error) {
@@ -65,8 +64,8 @@ func normalizeSharedDataPlane(options option.EBPFSharedOptions) (string, error) 
 }
 
 const (
-	localDataPlaneTC     = "tc"
-	localDataPlaneCgroup = "cgroup"
+	localDataPlaneSocketAssign = "socket_assign"
+	localDataPlaneCgroup       = "cgroup"
 )
 
 func normalizeLocalDataPlane(options option.EBPFLocalOptions) (string, string, error) {
@@ -74,7 +73,7 @@ func normalizeLocalDataPlane(options option.EBPFLocalOptions) (string, string, e
 	if dataPlane == "" {
 		dataPlane = localDataPlaneCgroup
 	}
-	if dataPlane != localDataPlaneTC && dataPlane != localDataPlaneCgroup {
+	if dataPlane != localDataPlaneSocketAssign && dataPlane != localDataPlaneCgroup {
 		return "", "", E.New("unknown local.data_plane: ", dataPlane)
 	}
 	if dataPlane != localDataPlaneCgroup && options.CgroupPath != "" {
@@ -107,6 +106,9 @@ func validateLocalOptions(enabled bool, options option.EBPFLocalOptions) error {
 	}
 	if options.BypassPrivateAddress != nil {
 		return E.New("local.bypass_private_address requires local interception")
+	}
+	if len(options.BypassExclude) > 0 {
+		return E.New("local.bypass_exclude requires local interception")
 	}
 	if len(options.IncludeUID) > 0 || len(options.IncludeUIDRange) > 0 ||
 		len(options.ExcludeUID) > 0 || len(options.ExcludeUIDRange) > 0 ||
@@ -166,7 +168,7 @@ func normalizeFakeIPICMP(mode string) (bool, error) {
 // configuration that can never do anything, is what "确认某种模式无法安全支持时，
 // 应在显式开启时返回配置或能力错误" asks for.
 //
-// Every path with a TC attachment can host the responder: local.data_plane=tc
+// Every path with a TC attachment can host the responder: local.data_plane=socket_assign
 // and shared.data_plane=socket_assign both attach through commonEBPF.TCBackend,
 // while shared.data_plane=packet_rewrite attaches through
 // commonEBPF.SharedPacketRewriteBackend. Both library backends receive the
@@ -187,7 +189,7 @@ func validateFakeIPICMP(
 	if !fakeIPIPv4.IsValid() && !fakeIPIPv6.IsValid() {
 		return E.New("fakeip_icmp=reply requires a FakeIP range to be configured (dns fakeip transport)")
 	}
-	hasLocalTC := localEnabled && localDataPlane == localDataPlaneTC
+	hasLocalTC := localEnabled && localDataPlane == localDataPlaneSocketAssign
 	hasSharedAttachment := sharedEnabled && (sharedDataPlane == sharedDataPlaneSocketAssign || sharedDataPlane == sharedDataPlanePacketRewrite)
 	if hasLocalTC || hasSharedAttachment {
 		return nil
@@ -195,10 +197,10 @@ func validateFakeIPICMP(
 	if localEnabled && localDataPlane == localDataPlaneCgroup && !sharedEnabled {
 		return E.New(
 			"fakeip_icmp=reply is not supported with local.data_plane=cgroup and no shared interception enabled: ",
-			"cgroup's connect()/sendmsg() hooks cannot see or answer ICMP; switch to local.data_plane=tc, or enable shared interception",
+			"cgroup's connect()/sendmsg() hooks cannot see or answer ICMP; switch to local.data_plane=socket_assign, or enable shared interception",
 		)
 	}
-	return E.New("fakeip_icmp=reply requires local.data_plane=tc or shared interception (either shared.data_plane) to be enabled")
+	return E.New("fakeip_icmp=reply requires local.data_plane=socket_assign or shared interception (either shared.data_plane) to be enabled")
 }
 
 func normalizeDNSMode(mode string) (string, error) {
@@ -252,12 +254,48 @@ func validateSharedOptions(enabled bool, options option.EBPFSharedOptions) error
 	if enabled {
 		return nil
 	}
-	if options.DataPlane != "" || options.DNSMode != "" || len(options.Interface) > 0 || options.IPv6 != nil || options.BypassPrivateAddress != nil ||
-		len(options.BypassRuleSet) > 0 ||
+	if options.DefaultInterface || options.DataPlane != "" || options.DNSMode != "" || len(options.Interface) > 0 || options.IPv6 != nil || options.BypassPrivateAddress != nil ||
+		len(options.BypassExclude) > 0 ||
 		len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
 		len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0 ||
-		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 {
+		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 ||
+		len(options.BypassRuleSet) > 0 {
 		return E.New("shared options require shared interception")
+	}
+	return nil
+}
+
+func validatePortPolicyCapacity(name string, ranges []portRange, dnsMode string, enableTCP, enableUDP bool) error {
+	entries := make(map[uint32]struct{})
+	add := func(protocol uint8, port uint16) {
+		entries[uint32(protocol)<<16|uint32(port)] = struct{}{}
+	}
+	for _, portRange := range ranges {
+		for port := portRange.Start; port <= portRange.End; port++ {
+			if port == 53 && dnsMode != dnsModeOff {
+				continue
+			}
+			if enableTCP {
+				add(commonEBPF.ProtocolTCP, port)
+			}
+			if enableUDP {
+				add(commonEBPF.ProtocolUDP, port)
+			}
+			if port == portRange.End {
+				break
+			}
+		}
+	}
+	if dnsMode == dnsModeHijack || dnsMode == dnsModeRespectPolicy || dnsMode == dnsModeOff {
+		if enableTCP {
+			add(commonEBPF.ProtocolTCP, 53)
+		}
+		if enableUDP {
+			add(commonEBPF.ProtocolUDP, 53)
+		}
+	}
+	if len(entries) > commonEBPF.TCPolicyPortCapacity {
+		return E.New(name, " expands to ", len(entries), " port policy entries, exceeding eBPF TC port policy capacity ", commonEBPF.TCPolicyPortCapacity)
 	}
 	return nil
 }
@@ -326,23 +364,23 @@ func normalizeSharedOptions(options option.EBPFSharedOptions) (option.EBPFShared
 	}
 	options.Interface = interfaces
 	var err error
-	options.IncludeSourceCIDR, err = normalizeSourceCIDR("include_source_cidr", options.IncludeSourceCIDR)
+	options.IncludeSourceCIDR, err = normalizeCIDRs("shared.include_source_cidr", options.IncludeSourceCIDR)
 	if err != nil {
 		return option.EBPFSharedOptions{}, err
 	}
-	options.ExcludeSourceCIDR, err = normalizeSourceCIDR("exclude_source_cidr", options.ExcludeSourceCIDR)
+	options.ExcludeSourceCIDR, err = normalizeCIDRs("shared.exclude_source_cidr", options.ExcludeSourceCIDR)
 	if err != nil {
 		return option.EBPFSharedOptions{}, err
 	}
 	return options, nil
 }
 
-func normalizeSourceCIDR(name string, prefixes []netip.Prefix) (badoption.Listable[netip.Prefix], error) {
-	normalized := make(badoption.Listable[netip.Prefix], 0, len(prefixes))
+func normalizeCIDRs(name string, prefixes []netip.Prefix) (badoption.Listable[netip.Prefix], error) {
+	var normalized badoption.Listable[netip.Prefix]
 	seen := make(map[netip.Prefix]struct{}, len(prefixes))
 	for _, prefix := range prefixes {
 		if !prefix.IsValid() {
-			return nil, E.New("invalid shared.", name)
+			return nil, E.New("invalid ", name, " prefix")
 		}
 		prefix = prefix.Masked()
 		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {

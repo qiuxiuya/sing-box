@@ -24,6 +24,7 @@ on:
       - 'include/ebpf*.go'
       - 'protocol/ebpf/**'
       - 'protocol/tailscale/endpoint.go'
+      - 'protocol/tailscale/endpoint_self_bypass_test.go'
       - 'route/network*.go'
 
 concurrency:
@@ -41,13 +42,37 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
-          go-version: 1.26.8
+          go-version: 1.26.11
+
+      # Keep the ordinary build independent from the optional eBPF dialer
+      # integration. These packages must compile without with_ebpf as well.
+      - name: Test non-eBPF integration build
+        run: go test ./adapter ./common/dialer ./daemon
 
       - name: Test sing-box integration
         run: |
           go test -tags with_ebpf \
-            ./adapter ./common/dialer ./common/listener ./protocol/ebpf .
+            ./adapter ./common/dialer ./common/listener ./common/udpio ./protocol/ebpf ./daemon ./cmd/sing-box .
           go test -run '^$' -tags with_ebpf,with_gvisor ./protocol/tailscale
+
+      # sing-ebpf carries the generated objects, verifier checks, map layout
+      # checks and privileged packet-path fixtures. Run them with the exact
+      # module graph selected by sing-box so an API or ABI drift cannot be
+      # hidden by testing the two repositories in isolation.
+      - name: Test sing-ebpf compatibility and object ABI
+        run: |
+          set -euo pipefail
+          sing_ebpf_dir="$(go list -m -f '{{.Dir}}' github.com/CHIZI-0618/sing-ebpf)"
+          sing_ebpf_sing_version="$(awk '$1 == "github.com/sagernet/sing" { print $2; exit }' "$sing_ebpf_dir/go.mod")"
+          selected_sing_version="$(go list -m -f '{{.Version}}' github.com/sagernet/sing)"
+          echo "sing-ebpf requires sing $sing_ebpf_sing_version"
+          echo "sing-box selected sing $selected_sing_version"
+          if [ "$sing_ebpf_sing_version" != "$selected_sing_version" ]; then
+            echo "::notice::sing-ebpf has an older sing requirement; tests use sing-box's selected version"
+          fi
+          go test -tags with_ebpf \
+            github.com/CHIZI-0618/sing-ebpf/... \
+            ./protocol/ebpf
 
       # sing-ebpf owns verifier, program-run, attachment and packet-path tests.
       # This repository owns the sing-box integration around that library.

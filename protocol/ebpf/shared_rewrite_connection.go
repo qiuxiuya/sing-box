@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 
+	ECommon "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
@@ -16,7 +17,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	ECommon "github.com/CHIZI-0618/sing-ebpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -147,7 +147,7 @@ func (s *sharedRewrite) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 func (s *sharedRewrite) preparePacketConnection(key udpSessionKey, source M.Socksaddr, destination M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 	ctx := log.ContextWithNewID(s.inbound.ctx)
 	ctx = context.WithValue(ctx, udpNATContextKey{}, key)
-	clientState := s.sharedUDPClientTable.loadOrCreate(key)
+	clientState := s.sharedUDPClientTable.claimNATState(key)
 	writer := &sharedPacketWriter{
 		sharedRewrite: s,
 		key:           key,
@@ -201,18 +201,18 @@ func (w *sharedPacketWriter) WritePacketBatch(buffers []*buf.Buffer, destination
 	}
 	w.sharedRewrite.lifecycleAccess.RLock()
 	defer w.sharedRewrite.lifecycleAccess.RUnlock()
-	packetInfos := make([][]byte, len(buffers))
-	sources := make([]netip.Addr, len(buffers))
+	scratch := acquireUDPBatchMetadata(len(buffers))
+	defer releaseUDPBatchMetadata(scratch)
 	for index, destination := range destinations {
 		binding, err := w.ensureReplyBinding(destination.AddrPort())
 		if err != nil {
 			buf.ReleaseMulti(buffers)
 			return E.Cause(err, "recover missing shared-network UDP token for ", destination)
 		}
-		packetInfos[index] = binding.packetInfo
-		sources[index] = binding.address
+		scratch.packetInfos[index] = binding.packetInfo
+		scratch.sources[index] = binding.address
 	}
-	return w.sharedRewrite.listeners.writeUDPBatch(buffers, packetInfos, w.key.Source, sources)
+	return w.sharedRewrite.listeners.writeUDPBatch(buffers, scratch.packetInfos, w.key.Source, scratch.sources)
 }
 
 func (w *sharedPacketWriter) ensureReplyBinding(destination netip.AddrPort) (sharedUDPRedirectBinding, error) {

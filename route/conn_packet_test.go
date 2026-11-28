@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"net"
 	"testing"
@@ -18,7 +19,7 @@ import (
 func TestTrackedPacketConnPreservesDomain(t *testing.T) {
 	for _, wrapping := range []string{"tracked", "interrupt-tracked", "tracked-interrupt"} {
 		t.Run(wrapping, func(t *testing.T) {
-			manager := NewConnectionManager(nil)
+			manager := NewConnectionManager(context.Background(), nil)
 			upstream := &trackedTestPacketConn{destination: M.ParseSocksaddr("example.com:53")}
 			var conn net.PacketConn = upstream
 			if wrapping == "tracked-interrupt" {
@@ -52,7 +53,7 @@ func TestTrackedPacketConnPreservesDomain(t *testing.T) {
 func TestTrackedPacketConnUDPFallback(t *testing.T) {
 	local, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	manager := NewConnectionManager(nil)
+	manager := NewConnectionManager(context.Background(), nil)
 	tracked := manager.TrackPacketConn(local)
 	t.Cleanup(func() { tracked.Close() })
 	require.Implements(t, (*N.NetPacketConn)(nil), tracked)

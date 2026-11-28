@@ -22,7 +22,7 @@ icon: material/new-box
 
 源格式的默认规则和逻辑规则支持 `domain_match_strategy`。逻辑规则的策略会传递给未指定策略的子规则，否则使用路由级默认策略。
 
-当前二进制规则集格式无法保留显式策略，编译此类规则会报错，请使用源格式。
+当前二进制规则集格式无法保留显式策略，编译此类规则会报错，请使用源格式。在 iOS 上，这些源规则会保留在内存中，不转换为 mmap 存储。
 
 ### 结构
 
@@ -52,6 +52,7 @@ icon: material/new-box
       "domain_regex": [
         "^stun\\..+"
       ],
+      "domain_is_ech": true,
       "source_ip_cidr": [
         "10.0.0.0/24",
         "192.168.0.1"
@@ -142,8 +143,7 @@ icon: material/new-box
 !!! quote "sing-box 1.14.0 中的更改"
 
     当 DNS 规则引用此规则集时，此字段现在也会在 DNS 规则被未指定具体
-    DNS 服务器的内部域名解析匹配时生效。此前只有来自客户端的 DNS 查询
-    才会评估此字段。完整列表参阅
+    DNS 服务器的内部域名解析匹配时生效。参阅
     [迁移指南](/zh/migration/#dns-规则中的-ip_version-和-query_type-行为更改)。
 
     当 DNS 规则引用了包含此字段的规则集时，该 DNS 规则在同一 DNS 配置中
@@ -171,6 +171,10 @@ DNS 查询类型。值可以为整数或者类型名称字符串。
 #### domain_regex
 
 匹配域名正则表达式。
+
+#### domain_is_ech
+
+在路由规则中匹配嗅探到的 [ECH 公开名称](../route/rule.zh.md#domain_is_ech)。仅支持源格式规则集。
 
 #### source_ip_cidr
 
@@ -238,7 +242,7 @@ DNS 查询类型。值可以为整数或者类型名称字符串。
 
 !!! quote ""
 
-    仅在 Android 与 Apple 平台图形客户端中支持。
+    仅在 Android 与 Apple 平台图形客户端、安卓核心中支持。
 
 匹配网络类型。
 

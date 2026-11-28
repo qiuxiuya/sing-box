@@ -7,20 +7,20 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/internal/ebpfcleanup"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
-
-	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 )
 
 const (
@@ -58,6 +58,90 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.EBPFInboundOptions](registry, C.TypeEBPF, NewInbound)
 }
 
+type inboundResources struct {
+	cgroupBackend          *commonEBPF.CgroupBackend
+	localRoutes            *commonEBPF.LocalRouteSet
+	selfBypass             *commonEBPF.SelfBypass
+	processTracker         processTrackerOwner
+	processTrackerRollback processTrackerOwner
+	processInfoCache       *processInfoCache
+	listeners              internalListenerSet
+	tcListeners            internalListenerSet
+	tcNamespace            *tcNamespace
+	tcNamespaceAccess      sync.RWMutex
+	udpNat                 *udpNATService
+	tcDataPlane            tcRuntime
+	tcDataPlaneAccess      sync.RWMutex
+	cgroupBackendAccess    sync.RWMutex
+	sharedRewrite          *sharedRewrite
+	sharedRewriteAccess    sync.RWMutex
+	udpClientTable         udpClientTable
+	udpReplySockets        udpReplySocketPool
+}
+
+type inboundWorkers struct {
+	policyWake                chan struct{}
+	policyCancel              context.CancelFunc
+	policyDone                chan struct{}
+	cgroupReleaseWait         sync.WaitGroup
+	cgroupRecoveryAccess      sync.Mutex
+	cgroupRecoveryCancel      context.CancelFunc
+	cgroupRecoveryDone        chan struct{}
+	cgroupRecoveryEvents        chan commonEBPF.UDPReleaseEvent
+	cgroupRecoverySweepWake     chan struct{}
+	cgroupRecoveryExpiryWake    chan struct{}
+	cgroupRecoveryExpiryPending bool
+	cgroupRecoveryReaderError   chan struct{}
+	interfaceMonitor          tcInterfaceMonitor
+	tcAssignmentWake          chan struct{}
+	tcAssignmentJanitorAccess sync.Mutex
+	tcAssignmentJanitorCancel context.CancelFunc
+	tcAssignmentJanitorDone   chan struct{}
+}
+
+type inboundDiagnostics struct {
+	networkGeneration             uint64
+	udpWarnings                   udpWarningLimiters
+	tcpWarnings                   warningLimiter
+	policyWarnings                warningLimiter
+	interfaceWarnings             interfaceWarningLimiters
+	diagnostics                   tcOutcomeHistory
+	counters                      ebpfCounters
+	tcReturnSweepEntries          atomic.Uint64
+	tcReturnSweepCapacity         atomic.Uint64
+	tcReturnSweepScanned          atomic.Uint64
+	tcReturnSweepRemoved          atomic.Uint64
+	tcAssignmentSweepUsageKnown   atomic.Bool
+	tcReturnSweepUsageKnown       atomic.Bool
+	tcAssignmentSweepFailureMap   atomic.Value
+	tcAssignmentSweepScanned      atomic.Uint64
+	tcAssignmentSweepRemoved      atomic.Uint64
+	tcAssignmentSweepMissing      atomic.Uint64
+	tcAssignmentSweepSuperseded   atomic.Uint64
+	tcAssignmentSweepInFlight     atomic.Uint64
+	tcAssignmentSweepComplete     atomic.Bool
+	tcAssignmentSweepEntries      atomic.Uint64
+	tcAssignmentSweepCapacity     atomic.Uint64
+	tcAssignmentSweepPressure     atomic.Bool
+	tcAssignmentPressureRounds    atomic.Uint32
+	tcAssignmentSweepRuns         atomic.Uint64
+	tcAssignmentSweepPartial      atomic.Uint64
+	tcAssignmentSweepFailure      atomic.Value
+	tcAssignmentSweepLastAt       atomic.Int64
+	tcAssignmentSweepPartialAt    atomic.Int64
+	cgroupRecoveryQueueOverflows  atomic.Uint64
+	cgroupRecoveryQueueOverflowAt atomic.Int64
+	// diagnosticsAPICache is request-driven only. API polling can be frequent,
+	// so native per-CPU counter reads are coalesced for a short window.
+	diagnosticsAPIAccess sync.Mutex
+	diagnosticsAPIAt     time.Time
+	diagnosticsAPIValue  adapter.EBPFRuntimeDiagnostics
+	// kernelRuntimeAPICache protects expensive global program/map enumeration.
+	kernelRuntimeAPIAccess sync.Mutex
+	kernelRuntimeAPIAt     time.Time
+	kernelRuntimeAPIValue  adapter.EBPFKernelRuntimeDiagnostics
+}
+
 type Inbound struct {
 	inbound.Adapter
 	ctx                       context.Context
@@ -67,20 +151,12 @@ type Inbound struct {
 	localEnabled              bool
 	localDataPlane            string
 	cgroupPath                string
-	cgroupBackend             *commonEBPF.CgroupBackend
-	localRoutes               *commonEBPF.LocalRouteSet
 	redirectIPv4Prefix        netip.Prefix
 	redirectIPv6Prefix        netip.Prefix
-	selfBypass                *commonEBPF.SelfBypass
 	selfBypassCgroup          bool
-	processTracker            processTrackerOwner
-	processTrackerRollback    processTrackerOwner
-	processInfoCache          *processInfoCache
 	usePlatformProcessFinder  bool
-	listeners                 internalListenerSet
-	udpNat                    *udpNATService
-	tcDataPlane               tcRuntime
 	udpTimeout                time.Duration
+	udpFragment               bool
 	enableTCP                 bool
 	enableUDP                 bool
 	localDNSMode              string
@@ -92,126 +168,43 @@ type Inbound struct {
 	sharedOptions             option.EBPFSharedOptions
 	sharedEnabled             bool
 	sharedDataPlane           string
-	sharedRewrite             *sharedRewrite
-	sharedRewriteAccess       sync.RWMutex
 	sharedIPv6                bool
 	sharedBypassPrivate       bool
 	localBypassPort           []portRange
 	sharedBypassPort          []portRange
+	localBypassExclude        []netip.Prefix
+	sharedBypassExclude       []netip.Prefix
 	tcPriority                uint16
-	networkGeneration         uint64
 	fakeIPIPv4Prefix          netip.Prefix
 	fakeIPIPv6Prefix          netip.Prefix
 	fakeIPICMPReply           bool
+	retainedCleanupOnce       sync.Once
+	retainedCleanup           *ebpfcleanup.Entry
 	sharedIncludeMAC          []commonEBPF.MACAddress
 	sharedExcludeMAC          []commonEBPF.MACAddress
 	localInitialDestinations  []commonEBPF.CIDRDecision
 	sharedInitialDestinations []commonEBPF.CIDRDecision
-	tcDataPlaneAccess         sync.RWMutex
-	cgroupBackendAccess       sync.RWMutex
-	cgroupReleaseWait         sync.WaitGroup
 	lifecycleAccess           sync.Mutex
-	interfaceMonitor          tcInterfaceMonitor
-
 	bypassRuleSetAccess       sync.Mutex
-	bypassRuleSet             []adapter.RuleSet
-	bypassRuleSetCallbacks    []*list.Element[adapter.RuleSetUpdateCallback]
-	bypassRuleSetStarted      bool
-	bypassRuleSetPolicy       []commonEBPF.CIDRDecision
-	bypassRuleSetNeedsRetry   bool
-	bypassRuleSetInconsistent bool
-	// bypassRuleSetExpectedPolicy is the content applyBypassCIDRPolicyLocked
-	// most recently attempted, successful or not -- see
-	// bypassRuleSetExpectedVersion's doc comment below for why a version
-	// number needs its own content to compare each new attempt against,
-	// distinct from bypassRuleSetPolicy (the last CONFIRMED content).
-	bypassRuleSetExpectedPolicy []commonEBPF.CIDRDecision
-	// bypassRuleSetPolicyVersion is the compiled bypass_rule_set policy's own
-	// content-based version: it advances only when a newly compiled policy
-	// actually differs (by value, via reflect.DeepEqual) from the one
-	// currently in effect, so it answers "which policy generation is this",
-	// not "how many times has an apply been attempted" -- retrying the same
-	// compiled content after a failure does not advance it. It is committed
-	// only alongside bypassRuleSetPolicy itself, on a fully successful apply
-	// -- so together they name the policy this inbound has actually
-	// confirmed applying, the "last successfully applied" state.
-	//
-	// bypassRuleSetExpectedVersion is the different thing a diagnostics
-	// reader needs while a retry is outstanding: the version of the most
-	// recently ATTEMPTED policy, updated unconditionally on every call to
-	// applyBypassCIDRPolicyLocked regardless of whether that attempt
-	// succeeded -- the "what we are currently trying to converge to"
-	// state. While bypassRuleSetNeedsRetry is true,
-	// bypassRuleSetExpectedVersion names the target a later retry is
-	// chasing; bypassRuleSetPolicyVersion still names whatever was last
-	// actually confirmed, which lags behind it by construction. The two
-	// coincide exactly when nothing is currently pending: that is what
-	// "caught up" means here, not any particular field's value in
-	// isolation.
-	//
-	// bypassRuleSetRetryCount is scoped precisely to retries:
-	// retryBypassRuleSetIfNeededLocked is the only place that increments
-	// it, so it counts scheduler-driven retries of a previously-failed
-	// apply specifically, not the original attempt and not a fresh apply
-	// triggered by rule-set content actually changing.
-	//
-	// The three backend fields below record, per backend, its own
-	// confirmed position in the policy version sequence (i.e. relative to
-	// bypassRuleSetPolicyVersion, not bypassRuleSetExpectedVersion) -- see
-	// bypassRuleSetBackendVersion's doc comment for what "confirmed" means
-	// and does not mean once a compensating revert has failed.
-	bypassRuleSetPolicyVersion         uint64
-	bypassRuleSetExpectedVersion       uint64
-	bypassRuleSetRetryCount            uint64
-	bypassRuleSetTC                    bypassRuleSetBackendVersion
-	bypassRuleSetCgroup                bypassRuleSetBackendVersion
-	bypassRuleSetShared                bypassRuleSetBackendVersion
-	sharedBypassRuleSet                []adapter.RuleSet
-	sharedBypassRuleSetCallbacks       []*list.Element[adapter.RuleSetUpdateCallback]
-	sharedBypassRuleSetStarted         bool
-	sharedBypassRuleSetPolicy          []commonEBPF.CIDRDecision
-	sharedBypassRuleSetNeedsRetry      bool
-	sharedBypassRuleSetInconsistent    bool
-	sharedBypassRuleSetExpectedPolicy  []commonEBPF.CIDRDecision
-	sharedBypassRuleSetPolicyVersion   uint64
-	sharedBypassRuleSetExpectedVersion uint64
-	sharedBypassRuleSetRetryCount      uint64
-	sharedBypassRuleSetTC              bypassRuleSetBackendVersion
-	sharedBypassRuleSetShared          bypassRuleSetBackendVersion
-
-	udpClientTable    udpClientTable
-	udpReplySockets   udpReplySocketPool
-	udpWarnings       udpWarningLimiters
-	tcpWarnings       warningLimiter
-	policyWarnings    warningLimiter
-	interfaceWarnings interfaceWarningLimiters
-	diagnostics       tcOutcomeHistory
-	counters          ebpfCounters
-	// diagnosticsAPICache is request-driven only. API polling can be frequent,
-	// so native per-CPU counter reads are coalesced for a short
-	// window without adding a timer or background wakeup.
-	diagnosticsAPIAccess sync.Mutex
-	diagnosticsAPIAt     time.Time
-	diagnosticsAPIValue  adapter.EBPFRuntimeDiagnostics
-	// kernelRuntimeAPICache protects the more expensive global program/map
-	// enumeration. It remains request-driven and never starts a timer.
-	kernelRuntimeAPIAccess sync.Mutex
-	kernelRuntimeAPIAt     time.Time
-	kernelRuntimeAPIValue  adapter.EBPFKernelRuntimeDiagnostics
+	localBypassRules          bypassRuleSetState
+	sharedBypassRules         bypassRuleSetState
+	inboundResources
+	inboundWorkers
+	inboundDiagnostics
 }
 
-func (i *Inbound) localTCEnabled() bool {
-	return i.localEnabled && i.localDataPlane == localDataPlaneTC
+func (i *Inbound) localSocketAssignEnabled() bool {
+	return i.localEnabled && i.localDataPlane == localDataPlaneSocketAssign
 }
-
+func (i *Inbound) socketAssignIPv6Enabled() bool {
+	return i.localSocketAssignEnabled() && i.localIPv6 || i.sharedSocketAssignEnabled() && i.sharedIPv6
+}
 func (i *Inbound) localCgroupEnabled() bool {
 	return i.localEnabled && i.localDataPlane == localDataPlaneCgroup
 }
-
 func (i *Inbound) sharedSocketAssignEnabled() bool {
 	return i.sharedEnabled && i.sharedDataPlane == sharedDataPlaneSocketAssign
 }
-
 func (i *Inbound) sharedRewriteEnabled() bool {
 	return i.sharedEnabled && i.sharedDataPlane == sharedDataPlanePacketRewrite
 }
@@ -269,6 +262,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
+	localBypassExclude, err := normalizeCIDRs("local.bypass_exclude", options.Local.BypassExclude)
+	if err != nil {
+		return nil, err
+	}
+	sharedBypassExclude, err := normalizeCIDRs("shared.bypass_exclude", options.Shared.BypassExclude)
+	if err != nil {
+		return nil, err
+	}
 	sharedIncludeMAC, err := parseSharedMACAddresses(
 		"include_mac_address",
 		sharedOptions.IncludeMACAddress,
@@ -286,6 +287,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	network := options.Network.Build()
 	enableTCP := common.Contains(network, N.NetworkTCP)
 	enableUDP := common.Contains(network, N.NetworkUDP)
+	if err = validatePortPolicyCapacity("local bypass_port", localBypassPort, localDNSMode, enableTCP, enableUDP); err != nil {
+		return nil, err
+	}
+	if err = validatePortPolicyCapacity("shared bypass_port", sharedBypassPort, sharedDNSMode, enableTCP, enableUDP); err != nil {
+		return nil, err
+	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	if networkManager == nil {
 		return nil, E.New("missing network manager")
@@ -312,11 +319,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			platform := service.FromContext[adapter.PlatformInterface](ctx)
 			return platform != nil && platform.UsePlatformConnectionOwnerFinder()
 		}(),
-		localEnabled:        localEnabled,
-		localDataPlane:      localDataPlane,
-		cgroupPath:          cgroupPath,
-		selfBypass:          selfBypass,
-		processInfoCache:    newProcessInfoCache(),
+		localEnabled:   localEnabled,
+		localDataPlane: localDataPlane,
+		cgroupPath:     cgroupPath,
+		inboundResources: inboundResources{
+			selfBypass:       selfBypass,
+			processInfoCache: newProcessInfoCache(),
+		},
 		enableTCP:           enableTCP,
 		enableUDP:           enableUDP,
 		localDNSMode:        localDNSMode,
@@ -329,6 +338,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		sharedBypassPrivate: options.Shared.BypassPrivateAddress == nil || *options.Shared.BypassPrivateAddress,
 		localBypassPort:     localBypassPort,
 		sharedBypassPort:    sharedBypassPort,
+		localBypassExclude:  localBypassExclude,
+		sharedBypassExclude: sharedBypassExclude,
 		tcPriority:          uint16(options.TCPriority),
 		sharedIncludeMAC:    sharedIncludeMAC,
 		sharedExcludeMAC:    sharedExcludeMAC,
@@ -341,10 +352,15 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		},
 		androidUIDOptions: newAndroidUIDOptions(options.Local),
 		fakeIPICMPReply:   fakeIPICMPReply,
+		inboundWorkers: inboundWorkers{
+			policyWake:       make(chan struct{}, 1),
+			tcAssignmentWake: make(chan struct{}, 1),
+		},
 	}
 	if inbound.tcPriority == 0 {
 		inbound.tcPriority = defaultTCPriority
 	}
+	inbound.tcAssignmentSweepFailure.Store("")
 	if dnsTransportManager := service.FromContext[adapter.DNSTransportManager](ctx); dnsTransportManager != nil {
 		if fakeIPTransport := dnsTransportManager.FakeIP(); fakeIPTransport != nil {
 			if rangeProvider, loaded := fakeIPTransport.Store().(fakeIPRangeProvider); loaded {
@@ -380,18 +396,24 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		return nil
 	}
-	if err = loadRuleSets("local", &inbound.bypassRuleSet, options.BypassRuleSet, options.Local.BypassRuleSet); err != nil {
+	if err = loadRuleSets("local", &inbound.localBypassRules.ruleSets, options.Local.BypassRuleSet); err != nil {
 		return nil, err
 	}
-	if err = loadRuleSets("shared", &inbound.sharedBypassRuleSet, options.BypassRuleSet, options.Shared.BypassRuleSet); err != nil {
+	if err = loadRuleSets("shared", &inbound.sharedBypassRules.ruleSets, options.Shared.BypassRuleSet); err != nil {
 		return nil, err
 	}
 	udpTimeout := C.UDPTimeout
 	if options.UDPTimeout != 0 {
 		udpTimeout = time.Duration(options.UDPTimeout)
 	}
+	if udpTimeout < 5*time.Second {
+		return nil, E.New("eBPF UDP timeout must be at least 5s: ", udpTimeout)
+	}
 	inbound.udpTimeout = udpTimeout
-	inbound.udpNat = newUDPNATService(inbound, inbound.preparePacketConnection, udpTimeout)
+	inbound.udpFragment = options.UDPFragment != nil && *options.UDPFragment
+	if inbound.enableUDP && (inbound.localEnabled || inbound.sharedSocketAssignEnabled()) {
+		inbound.udpNat = newIdleUDPNATService(inbound, inbound.preparePacketConnection, udpTimeout)
+	}
 	return inbound, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	snellprotocol "github.com/sagernet/sing-snell"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -35,6 +36,49 @@ func TestBuildSnellNetworks(t *testing.T) {
 	networks, err := buildSnellNetworks(5, option.NetworkList(N.NetworkUDP))
 	require.NoError(t, err)
 	require.Equal(t, []string{N.NetworkUDP}, networks)
+}
+
+func TestOutboundMultiplexEnabled(t *testing.T) {
+	for _, version := range []int{4, 5, 6} {
+		for _, reuse := range []bool{false, true} {
+			created, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().NewLogger("snell"), "test", option.SnellOutboundOptions{
+				AbstractSnellOutboundOptions: option.AbstractSnellOutboundOptions{
+					ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 1080},
+					PSK:           "test-password",
+					Reuse:         reuse,
+				},
+				Version: version,
+			})
+			require.NoError(t, err)
+			require.Equal(t, reuse, created.(*Outbound).MultiplexEnabled())
+			scope := startTestSnellOutbound(t, created.(*Outbound))
+			require.NoError(t, scope.Close())
+		}
+	}
+}
+
+type keepSessionTestClient struct {
+	lazyPacketTestClient
+	keep bool
+}
+
+func (c *keepSessionTestClient) DialContext(ctx context.Context, _ M.Socksaddr) (net.Conn, error) {
+	c.keep = snellprotocol.KeepSessionFromContext(ctx)
+	return nil, os.ErrInvalid
+}
+
+func TestOutboundPreservesKeepSession(t *testing.T) {
+	client := new(keepSessionTestClient)
+	outbound := &Outbound{client: client, logger: log.NewNOPFactory().NewLogger("snell")}
+	for _, keep := range []bool{true, false} {
+		ctx := context.Background()
+		if keep {
+			ctx = snellprotocol.ContextWithKeepSession(ctx)
+		}
+		_, err := outbound.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("example.com:443"))
+		require.ErrorIs(t, err, os.ErrInvalid)
+		require.Equal(t, keep, client.keep)
+	}
 }
 
 func TestValidateSnellOutboundVersionOptions(t *testing.T) {
@@ -90,13 +134,15 @@ func TestV6QUICProxyModeConfiguration(t *testing.T) {
 			)
 			require.NoError(t, err)
 			outbound := created.(*Outbound)
+			require.Nil(t, outbound.quicDestCache)
+			scope := startTestSnellOutbound(t, outbound)
 			require.Equal(t, enabled, outbound.quicProxyMode)
 			if enabled {
 				require.NotNil(t, outbound.quicDestCache)
 			} else {
 				require.Nil(t, outbound.quicDestCache)
 			}
-			require.NoError(t, outbound.Close())
+			require.NoError(t, scope.Close())
 		})
 	}
 }
@@ -320,6 +366,8 @@ func (d *lazyPacketTestDialer) ListenPacket(context.Context, M.Socksaddr) (net.P
 type lazyPacketTestClient struct {
 	writeStarted chan struct{}
 	resetCalled  bool
+	keepIdle     bool
+	idleClosed   bool
 }
 
 func (c *lazyPacketTestClient) DialContext(context.Context, M.Socksaddr) (net.Conn, error) {
@@ -342,7 +390,34 @@ func (c *lazyPacketTestClient) DialPacketConn(conn net.Conn) (N.NetPacketConn, e
 
 func (c *lazyPacketTestClient) Reset() { c.resetCalled = true }
 
+func (c *lazyPacketTestClient) SetKeepIdleConnections(keep bool) { c.keepIdle = keep }
+
+func (c *lazyPacketTestClient) CloseIdleConnections() { c.idleClosed = true }
+
 func (c *lazyPacketTestClient) Close() error { return nil }
+
+func TestOutboundIdleConnections(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		outbound := &Outbound{}
+		scope := startTestSnellOutbound(t, outbound)
+		require.NotPanics(t, func() {
+			outbound.SetKeepIdleConnections(true)
+			outbound.SetKeepIdleConnections(false)
+			outbound.CloseIdleConnections()
+		})
+		require.NoError(t, scope.Close())
+	})
+	t.Run("client", func(t *testing.T) {
+		client := &lazyPacketTestClient{}
+		outbound := &Outbound{client: client}
+		outbound.SetKeepIdleConnections(true)
+		require.True(t, client.keepIdle)
+		outbound.SetKeepIdleConnections(false)
+		require.False(t, client.keepIdle)
+		outbound.CloseIdleConnections()
+		require.True(t, client.idleClosed)
+	})
+}
 
 func TestInterfaceUpdated(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) {
@@ -411,4 +486,90 @@ func TestQUICProxyLazyPacketConnCloseDuringInit(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Close did not interrupt Snell packet initialization")
 	}
+}
+
+type readyLazyPacketTestClient struct {
+	lazyPacketTestClient
+	packetConn N.NetPacketConn
+}
+
+func (c *readyLazyPacketTestClient) DialPacketConn(net.Conn) (N.NetPacketConn, error) {
+	return c.packetConn, nil
+}
+
+type echoMemoryPacketConn struct {
+	reads         chan []byte
+	writes        [][]byte
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (c *echoMemoryPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+	data := <-c.reads
+	return copy(p, data), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}, nil
+}
+
+func (c *echoMemoryPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	return len(p), nil
+}
+
+func (c *echoMemoryPacketConn) Close() error                       { return nil }
+func (c *echoMemoryPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (c *echoMemoryPacketConn) SetDeadline(t time.Time) error      { c.readDeadline, c.writeDeadline = t, t; return nil }
+func (c *echoMemoryPacketConn) SetReadDeadline(t time.Time) error  { c.readDeadline = t; return nil }
+func (c *echoMemoryPacketConn) SetWriteDeadline(t time.Time) error { c.writeDeadline = t; return nil }
+
+func TestQUICProxyLazyPacketConnClearDeadlineAfterInit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		newDeadline func() time.Time
+	}{
+		{"clear", func() time.Time { return time.Time{} }},
+		{"extend", func() time.Time { return time.Now().Add(time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := &echoMemoryPacketConn{reads: make(chan []byte, 1)}
+			backing.reads <- []byte("pong")
+			outbound := &Outbound{
+				tcpDialer: &lazyPacketTestDialer{conn: new(captureQUICProxyWritesConn)},
+				client:    &readyLazyPacketTestClient{packetConn: bufio.NewPacketConn(backing)},
+			}
+			packetConn := newQUICProxyLazyPacketConn(context.Background(), outbound, M.Socksaddr{}, M.ParseSocksaddr("127.0.0.1:443"), false)
+			t.Cleanup(func() { packetConn.Close() })
+
+			// Arm a short handshake deadline before first-packet initialization.
+			require.NoError(t, packetConn.SetDeadline(time.Now().Add(40*time.Millisecond)))
+			written, err := packetConn.WriteTo([]byte("hello"), M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, err)
+			require.Equal(t, 5, written)
+
+			// Clear or extend the deadline after init completes, then wait past the old pre-init deadline.
+			require.NoError(t, packetConn.SetDeadline(tc.newDeadline()))
+			time.Sleep(70 * time.Millisecond)
+
+			written, err = packetConn.WriteTo([]byte("world"), M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, err)
+			require.Equal(t, 5, written)
+
+			readBuf := make([]byte, 16)
+			n, _, err := packetConn.ReadFrom(readBuf)
+			require.NoError(t, err)
+			require.Equal(t, "pong", string(readBuf[:n]))
+		})
+	}
+}
+
+func startTestSnellOutbound(t *testing.T, outbound *Outbound) *adapter.Scope {
+	t.Helper()
+	scope := adapter.NewScope(t.Context(), log.NewNOPFactory().Logger())
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, outbound.Start(adapter.StartStateInitialize, scope))
+	return scope
 }

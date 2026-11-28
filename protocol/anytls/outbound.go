@@ -54,7 +54,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, C.ErrTLSRequired
 	}
 
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, common.PtrValueOrDefault(options.TLS))
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        common.PtrValueOrDefault(options.TLS),
+		DomainResolver: options.DomainResolver,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +90,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return outbound, nil
 }
 
-func (h *Outbound) Start(stage adapter.StartStage) error {
+func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
@@ -93,6 +99,7 @@ func (h *Outbound) Start(stage adapter.StartStage) error {
 		return err
 	}
 	h.client = client
+	scope.Add(client.Close)
 	h.uotClient = &uot.Client{
 		Dialer:  anytlsDialer(client.CreateProxy),
 		Version: uot.Version,
@@ -118,7 +125,7 @@ func (d anytlsDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 }
 
 func (h *Outbound) dialOut(ctx context.Context) (net.Conn, error) {
-	return h.dialer.DialTLSContext(ctx, h.server)
+	return h.dialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), h.server)
 }
 
 func (h *Outbound) MultiplexEnabled() bool {
@@ -152,8 +159,4 @@ func (h *Outbound) InterfaceUpdated(context.Context) {
 	if h.client != nil {
 		h.client.Reset()
 	}
-}
-
-func (h *Outbound) Close() error {
-	return common.Close(common.PtrOrNil(h.client))
 }

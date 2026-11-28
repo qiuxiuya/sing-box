@@ -151,6 +151,7 @@ type RawDefaultRule struct {
 	DomainSuffix             badoption.Listable[string]                                                  `json:"domain_suffix,omitempty"`
 	DomainKeyword            badoption.Listable[string]                                                  `json:"domain_keyword,omitempty"`
 	DomainRegex              badoption.Listable[string]                                                  `json:"domain_regex,omitempty"`
+	DomainIsECH              bool                                                                        `json:"domain_is_ech,omitzero"`
 	Geosite                  badoption.Listable[string]                                                  `json:"geosite,omitempty" schema:"omit"`
 	SourceGeoIP              badoption.Listable[string]                                                  `json:"source_geoip,omitempty" schema:"omit"`
 	GeoIP                    badoption.Listable[string]                                                  `json:"geoip,omitempty" schema:"omit"`
@@ -199,15 +200,27 @@ func (r DefaultRule) MarshalJSON() ([]byte, error) {
 	return badjson.MarshallObjects(r.RawDefaultRule, r.RuleAction)
 }
 
+func NormalizeClashModes(modes []string) badoption.Listable[string] {
+	var normalized badoption.Listable[string]
+	for _, mode := range modes {
+		if mode != "" {
+			normalized = append(normalized, mode)
+		}
+	}
+	return normalized
+}
+
 func (r *DefaultRule) UnmarshalJSON(data []byte) error {
 	err := json.Unmarshal(data, &r.RawDefaultRule)
 	if err != nil {
 		return err
 	}
+	r.RawDefaultRule.ClashMode = NormalizeClashModes(r.RawDefaultRule.ClashMode)
 	return badjson.UnmarshallExcluded(data, &r.RawDefaultRule, &r.RuleAction)
 }
 
 func (r DefaultRule) IsValid() bool {
+	r.ClashMode = NormalizeClashModes(r.ClashMode)
 	var defaultValue DefaultRule
 	defaultValue.Invert = r.Invert
 	return !reflect.DeepEqual(r, defaultValue)
@@ -261,6 +274,7 @@ func unmarshalDefaultRuleContext(ctx context.Context, data []byte, rule *Default
 	if err != nil {
 		return err
 	}
+	rule.RawDefaultRule.ClashMode = NormalizeClashModes(rule.RawDefaultRule.ClashMode)
 	err = badjson.UnmarshallExcludedContext(ctx, data, &rule.RawDefaultRule, &rule.RuleAction)
 	if err != nil {
 		return err

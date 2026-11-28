@@ -2,6 +2,8 @@ package shadowtls
 
 import (
 	"context"
+	stdTLS "crypto/tls"
+	"crypto/x509"
 	"net"
 	"os"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-shadowtls"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -38,12 +41,21 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Version == 0 {
 		options.Version = 1
 	}
+	if options.Version != 2 && options.TLS.ECH != nil && options.TLS.ECH.Enabled {
+		return nil, E.New("ECH is only supported in ShadowTLS v2")
+	}
 
 	if options.Version == 1 {
 		options.TLS.MinVersion = "1.2"
 		options.TLS.MaxVersion = "1.2"
 	}
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, common.PtrValueOrDefault(options.TLS))
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        common.PtrValueOrDefault(options.TLS),
+		DomainResolver: options.DomainResolver,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -55,17 +67,25 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return common.Error(tls.ClientHandshake(ctx, conn, tlsConfig))
 		}
 	case 3:
-		if idConfig, loaded := tlsConfig.(tls.WithSessionIDGenerator); loaded {
+		if _, loaded := tlsConfig.(tls.WithSessionIDGenerator); loaded {
 			tlsHandshakeFunc = func(ctx context.Context, conn net.Conn, sessionIDGenerator shadowtls.TLSSessionIDGeneratorFunc) error {
-				idConfig.SetSessionIDGenerator(sessionIDGenerator)
-				return common.Error(tls.ClientHandshake(ctx, conn, tlsConfig))
+				handshakeConfig := tlsConfig.Clone()
+				handshakeConfig.(tls.WithSessionIDGenerator).SetSessionIDGenerator(sessionIDGenerator)
+				return common.Error(tls.ClientHandshake(ctx, conn, handshakeConfig))
 			}
 		} else {
 			stdTLSConfig, err := tlsConfig.STDConfig()
 			if err != nil {
 				return nil, err
 			}
-			tlsHandshakeFunc = shadowtls.DefaultTLSHandshakeFunc(options.Password, stdTLSConfig)
+			stdTLSConfig = bridgeVerifyConnectionToPeerCert(stdTLSConfig)
+			defaultHandshakeFunc := shadowtls.DefaultTLSHandshakeFunc(options.Password, stdTLSConfig)
+			handshakeTimeout := tlsConfig.HandshakeTimeout()
+			tlsHandshakeFunc = func(ctx context.Context, conn net.Conn, sessionIDGenerator shadowtls.TLSSessionIDGeneratorFunc) error {
+				ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+				defer cancel()
+				return defaultHandshakeFunc(ctx, conn, sessionIDGenerator)
+			}
 		}
 	}
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
@@ -100,4 +120,35 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
+}
+
+func bridgeVerifyConnectionToPeerCert(config *stdTLS.Config) *stdTLS.Config {
+	if config == nil || config.VerifyConnection == nil {
+		return config
+	}
+	cloned := config.Clone()
+	verifyConnection := cloned.VerifyConnection
+	existingVerifyPeer := cloned.VerifyPeerCertificate
+	serverName := cloned.ServerName
+	cloned.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+		if existingVerifyPeer != nil {
+			if err := existingVerifyPeer(rawCerts, verifiedChains); err != nil {
+				return err
+			}
+		}
+		certificates := make([]*x509.Certificate, 0, len(rawCerts))
+		for _, rawCert := range rawCerts {
+			certificate, err := x509.ParseCertificate(rawCert)
+			if err != nil {
+				return err
+			}
+			certificates = append(certificates, certificate)
+		}
+		return verifyConnection(stdTLS.ConnectionState{
+			ServerName:       serverName,
+			PeerCertificates: certificates,
+			VerifiedChains:   verifiedChains,
+		})
+	}
+	return cloned
 }

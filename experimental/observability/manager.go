@@ -110,11 +110,13 @@ func (m *Manager) Name() string {
 	return "observability"
 }
 
-func (m *Manager) Start(stage adapter.StartStage) error {
+func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateInitialize || m.started.Swap(true) {
 		return nil
 	}
+	scope.Add(m.Close)
 	m.startedAt = time.Now()
+	m.traffic.SetClosedConnectionsTTL(m.recentTTL)
 	m.traffic.SetClosedConnectionsLimit(m.recentConnections)
 	m.traffic.SetConnectionObserver(m)
 	m.logger.Info("observability started with ", m.recentConnections, " recent connections in memory")

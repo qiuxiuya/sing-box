@@ -51,25 +51,21 @@ var (
 )
 
 type Manager struct {
-	outbound adapter.OutboundManager
-
 	connections             compatible.Map[uuid.UUID, Tracker]
-	pendingConnections      compatible.Map[uuid.UUID, Tracker]
 	closedConnectionsAccess sync.Mutex
 	closedConnections       list.List[TrackerMetadata]
 	closedUploadTotal       int64
 	closedDownloadTotal     int64
 	closedConnectionsLimit  int
+	closedConnectionsTTL    time.Duration
 
 	eventSubscriber *observable.Subscriber[ConnectionEvent]
 	eventObserver   *observable.Observer[ConnectionEvent]
 	observer        atomic.Pointer[connectionObserverHolder]
-	cleaner         *cleanup.Cleaner
 }
 
-func NewManager(outbound adapter.OutboundManager) *Manager {
+func NewManager() *Manager {
 	return &Manager{
-		outbound:               outbound,
 		closedConnectionsLimit: defaultClosedConnectionsLimit,
 		eventSubscriber:        observable.NewSubscriber[ConnectionEvent](256),
 	}
@@ -79,20 +75,15 @@ func (m *Manager) Name() string {
 	return "traffic manager"
 }
 
-func (m *Manager) Start(stage adapter.StartStage) error {
+func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateInitialize {
 		m.eventObserver = observable.NewObserver(m.eventSubscriber, 64)
-		m.cleaner = cleanup.Add(m.Clear)
-	}
-	return nil
-}
-
-func (m *Manager) Close() error {
-	if m.cleaner != nil {
-		m.cleaner.Close()
-	}
-	if m.eventObserver != nil {
-		return m.eventObserver.Close()
+		scope.Add(m.eventObserver.Close)
+		cleaner := cleanup.Add(m.cleanupClosedConnections)
+		scope.Add(func() error {
+			cleaner.Close()
+			return nil
+		})
 	}
 	return nil
 }
@@ -127,6 +118,14 @@ func (m *Manager) SetClosedConnectionsLimit(limit int) {
 	m.closedConnectionsAccess.Unlock()
 }
 
+// SetClosedConnectionsTTL protects recent history from GC cleanup. A non-positive
+// TTL preserves the default behavior of clearing all closed connections on GC.
+func (m *Manager) SetClosedConnectionsTTL(ttl time.Duration) {
+	m.closedConnectionsAccess.Lock()
+	m.closedConnectionsTTL = ttl
+	m.closedConnectionsAccess.Unlock()
+}
+
 func (m *Manager) trafficCounters(metadata TrackerMetadata) *TrafficCounters {
 	observer := m.observer.Load()
 	if observer == nil {
@@ -151,13 +150,13 @@ func (m *Manager) join(tracker Tracker) {
 
 func (m *Manager) leave(tracker Tracker) {
 	metadata := tracker.Metadata()
-	closedAt := time.Now()
 	m.closedConnectionsAccess.Lock()
 	_, loaded := m.connections.LoadAndDelete(metadata.ID)
 	if !loaded {
 		m.closedConnectionsAccess.Unlock()
 		return
 	}
+	closedAt := time.Now()
 	metadataCopy := *metadata
 	metadataCopy.ClosedAt = closedAt
 	if m.closedConnectionsLimit > 0 && m.closedConnections.Len() >= m.closedConnectionsLimit {
@@ -238,11 +237,6 @@ func (m *Manager) Connection(id uuid.UUID) Tracker {
 }
 
 func (m *Manager) CloseAllConnections() {
-	// Dialing connections have no final attribution yet, but must still close.
-	m.pendingConnections.Range(func(_ uuid.UUID, tracker Tracker) bool {
-		tracker.Close()
-		return true
-	})
 	m.connections.Range(func(_ uuid.UUID, tracker Tracker) bool {
 		tracker.Close()
 		return true
@@ -257,4 +251,23 @@ func (m *Manager) Clear() {
 		m.closedDownloadTotal += element.Value.Download.Load()
 	}
 	m.closedConnections.Init()
+}
+
+func (m *Manager) cleanupClosedConnections() {
+	m.cleanupClosedConnectionsAt(time.Now())
+}
+
+func (m *Manager) cleanupClosedConnectionsAt(now time.Time) {
+	m.closedConnectionsAccess.Lock()
+	defer m.closedConnectionsAccess.Unlock()
+	cutoff := now.Add(-m.closedConnectionsTTL)
+	for element := m.closedConnections.Front(); element != nil; {
+		next := element.Next()
+		if m.closedConnectionsTTL <= 0 || element.Value.ClosedAt.Before(cutoff) {
+			evicted := m.closedConnections.Remove(element)
+			m.closedUploadTotal += evicted.Upload.Load()
+			m.closedDownloadTotal += evicted.Download.Load()
+		}
+		element = next
+	}
 }

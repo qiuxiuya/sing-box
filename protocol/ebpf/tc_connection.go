@@ -10,6 +10,7 @@ import (
 	"os"
 	"syscall"
 
+	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/process"
@@ -20,7 +21,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -34,12 +34,20 @@ func (i *Inbound) newTCConnection(
 	source := M.SocksaddrFromNet(conn.RemoteAddr()).AddrPort()
 	destination := M.SocksaddrFromNet(conn.LocalAddr()).AddrPort()
 	assignment, err := backend.LookupAssignment(commonEBPF.ProtocolTCP, source, destination, 0, true)
+	i.requestTCAssignmentMaintenance()
 	if err != nil {
 		i.counters.assignmentLookupFailures.Add(1)
 		i.tcpWarnings.errorContext(i.logger, ctx, "lookup TC eBPF TCP assignment: ", err)
 		_ = conn.Close()
 		return
 	}
+	returnHandle, err := backend.AcquireReturnRoute(commonEBPF.ProtocolTCP, source, destination)
+	if err != nil {
+		i.tcpWarnings.errorContext(i.logger, ctx, "retain TC eBPF TCP return route: ", err)
+		_ = conn.Close()
+		return
+	}
+	onClose = N.AppendClose(onClose, N.OnceClose(func(error) { returnHandle.Release() }))
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
 	metadata.Source = M.SocksaddrFromNetIP(source)
@@ -58,7 +66,7 @@ func (i *Inbound) newTCPacket(
 	source M.Socksaddr,
 	takeOwnership bool,
 ) bool {
-	_, destination, interfaceIndex, err := packetDestinationsFromOOB(oob)
+	_, destination, _, err := packetDestinationsFromOOB(oob)
 	if err != nil {
 		i.udpWarnings.packetInfo.warn(i.logger, "read TC eBPF UDP destination: ", err)
 		return false
@@ -68,10 +76,11 @@ func (i *Inbound) newTCPacket(
 		return false
 	}
 	client := source.AddrPort()
-	assignment, err := backend.LookupAssignment(commonEBPF.ProtocolUDP, client, destination, interfaceIndex, false)
-	if err != nil && interfaceIndex != 0 {
-		assignment, err = backend.LookupAssignment(commonEBPF.ProtocolUDP, client, destination, 0, false)
-	}
+	// The receiving ifindex belongs to the isolated namespace, not the
+	// original host interface. Original interface metadata is in the value.
+	assignmentKeyInterfaceIndex := uint32(0)
+	assignment, err := backend.LookupAssignment(commonEBPF.ProtocolUDP, client, destination, assignmentKeyInterfaceIndex, false)
+	i.requestTCAssignmentMaintenance()
 	if err != nil {
 		i.counters.assignmentLookupFailures.Add(1)
 		i.udpWarnings.originalDestination.warn(i.logger, "lookup TC eBPF UDP assignment: ", err)
@@ -91,7 +100,15 @@ func (i *Inbound) newTCPacket(
 		SocketCookie:   assignment.SocketCookie,
 		InterfaceIndex: assignment.InterfaceIndex,
 	}
-	i.udpClientTable.setDirectBinding(key, destination, sourceMAC, assignment.SocketCookie)
+	i.udpClientTable.setDirectAssignmentBinding(key, destination, sourceMAC, assignmentKeyInterfaceIndex, assignment)
+	state, loaded := i.udpClientTable.load(key)
+	if !loaded {
+		return false
+	}
+	if err = state.retainTCReturn(backend, client, destination); err != nil {
+		i.udpWarnings.originalDestination.warn(i.logger, "retain TC eBPF UDP return route: ", err)
+		return false
+	}
 	if takeOwnership {
 		i.udpNat.NewPacketBuffer(key, buffer, source, M.SocksaddrFromNetIP(destination), nil)
 		return true
@@ -129,10 +146,47 @@ func (i *Inbound) prepareTCPacketConnection(
 	key udpSessionKey,
 ) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 	ctx := log.ContextWithNewID(i.ctx)
-	clientState := i.udpClientTable.loadOrCreate(key)
-	writer := &tcPacketWriter{inbound: i, key: key, clientState: clientState}
+	clientState := i.udpClientTable.claimNATState(key)
+	var writer N.PacketWriter
+	if key.Scope == udpSessionScopeLocalCgroup {
+		writer = &cgroupPacketWriter{inbound: i, key: key, clientState: clientState}
+	} else {
+		writer = &tcPacketWriter{inbound: i, key: key, clientState: clientState}
+	}
 	return true, ctx, writer, func(error) {
-		i.deleteCgroupUDPRedirects(i.udpClientTable.delete(key, clientState))
+		cleanup := i.udpClientTable.deleteWithCleanup(key, clientState)
+		for _, handle := range cleanup.tcReturns {
+			handle.Release()
+		}
+		i.deleteCgroupUDPRedirects(cleanup.cgroupRedirects)
+		i.deleteTCAssignments(key, cleanup.tcAssignments)
+	}
+}
+
+func (i *Inbound) deleteTCAssignments(key udpSessionKey, assignments []tcAssignmentCleanup) {
+	if len(assignments) == 0 || (key.Scope != udpSessionScopeLocalTC && key.Scope != udpSessionScopeSharedTC) {
+		return
+	}
+	i.tcDataPlaneAccess.RLock()
+	dataPlane := i.tcDataPlane
+	i.tcDataPlaneAccess.RUnlock()
+	if dataPlane == nil {
+		return
+	}
+	backend := dataPlane.Backend()
+	if backend == nil || backend.IsClosed() {
+		return
+	}
+	for _, cleanup := range assignments {
+		if _, err := backend.RemoveAssignmentIfMatch(
+			commonEBPF.ProtocolUDP,
+			key.Source,
+			cleanup.destination,
+			cleanup.keyInterfaceIndex,
+			cleanup.assignment,
+		); err != nil && !errors.Is(err, unix.EBADF) {
+			i.udpWarnings.cleanup.warn(i.logger, "delete TC eBPF UDP assignment: ", err)
+		}
 	}
 }
 
@@ -140,18 +194,14 @@ type tcPacketWriter struct {
 	inbound        *Inbound
 	key            udpSessionKey
 	clientState    *udpClientState
-	newReplySocket func(netip.AddrPort) (*net.UDPConn, error)
+	newReplySocket func(netip.AddrPort) (*net.UDPConn, func(), error)
 }
 
 func (w *tcPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
 	destinationAddress := destination.AddrPort()
-	binding, err := w.ensureReplyBinding(destinationAddress)
-	if err != nil {
+	if _, err := w.ensureReplyBinding(destinationAddress); err != nil {
 		return err
-	}
-	if w.clientState.isCgroupDataPlane() {
-		return w.inbound.listeners.writeUDP(buffer.Bytes(), binding.packetInfo, w.key.Source, binding.redirectAddress)
 	}
 	entry, release, err := w.inbound.udpReplySockets.get(destinationAddress, w.replySocketFactory())
 	if err != nil {
@@ -165,29 +215,6 @@ func (w *tcPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr
 
 func (w *tcPacketWriter) ensureReplyBinding(destinationAddress netip.AddrPort) (udpRedirectBinding, error) {
 	binding, loaded := w.clientState.redirectBinding(destinationAddress)
-	if !loaded {
-		if w.clientState.isCgroupDataPlane() {
-			backend := w.inbound.cgroupBackendInstance()
-			if backend == nil {
-				return udpRedirectBinding{}, E.New("cgroup eBPF backend is closed")
-			}
-			redirectAddress, err := backend.ReserveUDPReplyRedirect(destinationAddress, w.inbound.listeners.selectedPort())
-			if err != nil {
-				return udpRedirectBinding{}, err
-			}
-			if !w.inbound.udpClientTable.setCgroupReplyBinding(w.key, w.clientState, destinationAddress, redirectAddress) {
-				_ = backend.DeleteRedirect(
-					commonEBPF.ProtocolUDP,
-					netip.AddrPortFrom(redirectAddress, w.inbound.listeners.selectedPort()),
-				)
-				return udpRedirectBinding{}, E.New("cgroup eBPF UDP reply binding was rejected")
-			}
-			binding, loaded = w.clientState.redirectBinding(destinationAddress)
-			if !loaded {
-				return udpRedirectBinding{}, E.New("cgroup eBPF UDP reply binding is unavailable")
-			}
-		}
-	}
 	if !loaded {
 		if !w.clientState.hasAddressFamily(destinationAddress.Addr().Is4()) {
 			return udpRedirectBinding{}, E.New("TC eBPF UDP reply alias limit reached or address family unavailable")
@@ -205,6 +232,15 @@ func (w *tcPacketWriter) ensureReplyBinding(destinationAddress netip.AddrPort) (
 			return udpRedirectBinding{}, E.New("TC eBPF UDP reply binding is unavailable")
 		}
 	}
+	if w.newReplySocket == nil {
+		backend := w.inbound.tcBackend()
+		if backend == nil {
+			return udpRedirectBinding{}, E.New("TC eBPF backend is closed")
+		}
+		if err := w.clientState.retainTCReplyReturn(backend, destinationAddress); err != nil {
+			return udpRedirectBinding{}, err
+		}
+	}
 	return binding, nil
 }
 
@@ -213,43 +249,27 @@ func (w *tcPacketWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []
 		buf.ReleaseMulti(buffers)
 		return os.ErrInvalid
 	}
-	if w.clientState.isCgroupDataPlane() {
-		packetInfos := make([][]byte, len(buffers))
-		sources := make([]netip.Addr, len(buffers))
-		for index, destination := range destinations {
-			binding, err := w.ensureReplyBinding(destination.AddrPort())
-			if err != nil {
-				buf.ReleaseMulti(buffers)
-				return err
-			}
-			packetInfos[index] = binding.packetInfo
-			sources[index] = binding.redirectAddress
-		}
-		return w.inbound.listeners.writeUDPBatch(buffers, packetInfos, w.key.Source, sources)
-	}
-	type packetGroup struct {
-		buffers      []*buf.Buffer
-		destinations []M.Socksaddr
-	}
-	groups := make(map[netip.AddrPort]*packetGroup)
+	scratch := acquireUDPPacketGroups()
+	defer releaseUDPPacketGroups(scratch)
 	client := M.SocksaddrFromNetIP(w.key.Source)
 	for index, destination := range destinations {
 		destinationAddress := destination.AddrPort()
-		if _, err := w.ensureReplyBinding(destinationAddress); err != nil {
-			buf.ReleaseMulti(buffers)
-			return err
-		}
-		group := groups[destinationAddress]
-		if group == nil {
-			group = &packetGroup{}
-			groups[destinationAddress] = group
+		group, created := scratch.group(destinationAddress)
+		if created {
+			// All packets in this group share one session and destination.
+			// Validate/retain once per batch, never cache across batches.
+			if _, err := w.ensureReplyBinding(destinationAddress); err != nil {
+				buf.ReleaseMulti(buffers)
+				return err
+			}
 		}
 		group.buffers = append(group.buffers, buffers[index])
 		group.destinations = append(group.destinations, client)
 	}
 	var batchErr error
-	for source, group := range groups {
-		entry, release, err := w.inbound.udpReplySockets.get(source, w.replySocketFactory())
+	for index := range scratch.groups {
+		group := &scratch.groups[index]
+		entry, release, err := w.inbound.udpReplySockets.get(group.source, w.replySocketFactory())
 		if err != nil {
 			w.logReplySocketError(err)
 			buf.ReleaseMulti(group.buffers)
@@ -272,7 +292,7 @@ func (w *tcPacketWriter) logReplySocketError(err error) {
 	}
 }
 
-func (w *tcPacketWriter) replySocketFactory() func(netip.AddrPort) (*net.UDPConn, error) {
+func (w *tcPacketWriter) replySocketFactory() func(netip.AddrPort) (*net.UDPConn, func(), error) {
 	if w.newReplySocket != nil {
 		return w.newReplySocket
 	}
@@ -281,25 +301,67 @@ func (w *tcPacketWriter) replySocketFactory() func(netip.AddrPort) (*net.UDPConn
 
 var _ N.PacketBatchWriter = (*tcPacketWriter)(nil)
 
+type cgroupRedirectBackend interface {
+	LookupOriginal(protocol uint8, listenerDestination netip.AddrPort) (commonEBPF.OriginalDestination, error)
+	DeleteRedirect(protocol uint8, listenerDestination netip.AddrPort) error
+	IsClosed() bool
+}
+
 func (i *Inbound) deleteCgroupUDPRedirects(addresses []netip.Addr) {
 	backend := i.cgroupBackendInstance()
 	if backend == nil {
 		return
 	}
+	i.deleteCgroupUDPRedirectsWith(backend, addresses)
+}
+
+func (i *Inbound) deleteCgroupUDPRedirectsWith(backend cgroupRedirectBackend, addresses []netip.Addr) {
+	if backend == nil || len(addresses) == 0 {
+		return
+	}
+	port := i.listeners.selectedPort()
+	var retainedRecovery bool
 	for _, address := range addresses {
-		destination := netip.AddrPortFrom(address, i.listeners.selectedPort())
+		destination := netip.AddrPortFrom(address, port)
+		_, lookupErr := backend.LookupOriginal(commonEBPF.ProtocolUDP, destination)
+		if errors.Is(lookupErr, unix.ENOENT) {
+			continue
+		}
 		if err := backend.DeleteRedirect(commonEBPF.ProtocolUDP, destination); err != nil && !errors.Is(err, unix.ENOENT) {
 			i.udpWarnings.cleanup.warn(i.logger, "delete cgroup eBPF UDP redirect: ", err)
+			if lookupErr == nil && !backend.IsClosed() {
+				retainedRecovery = true
+			}
+			continue
 		}
+		retainedRecovery = true
+	}
+	if retainedRecovery {
+		i.requestCgroupRecoveryExpirySweep()
 	}
 }
 
-func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (*net.UDPConn, error) {
+func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (*net.UDPConn, func(), error) {
 	network := "udp6"
 	if source.Addr().Is4() {
 		network = "udp4"
 	}
-	listenConfig := net.ListenConfig{Control: listener.UDPSocketBufferControl()}
+	fragmentControl := control.DisableUDPFragment()
+	if i.udpFragment {
+		fragmentControl = control.EnableUDPFragment()
+	}
+	listenConfig := net.ListenConfig{Control: control.Append(
+		listener.UDPSocketBufferControl(),
+		// This socket is created outside common/listener.Listener, so it
+		// must mirror ebpf.udp_fragment explicitly.
+		fragmentControl,
+	)}
+	var selfBypass *commonEBPF.SelfBypass
+	if provider, loaded := i.networkManager.(interface {
+		EBPFSelfBypass() *commonEBPF.SelfBypass
+	}); loaded {
+		selfBypass = provider.EBPFSelfBypass()
+	}
 	listenConfig.Control = control.Append(listenConfig.Control, func(_ string, _ string, rawConn syscall.RawConn) error {
 		err := control.Raw(rawConn, func(fd uintptr) error {
 			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
@@ -316,23 +378,39 @@ func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (*net.UDPConn, erro
 		if err != nil {
 			return err
 		}
-		if provider, loaded := i.networkManager.(interface {
-			EBPFSelfBypass() *commonEBPF.SelfBypass
-		}); loaded {
-			if tracker := provider.EBPFSelfBypass(); tracker != nil {
-				return tracker.RegisterSocket(rawConn)
-			}
-		}
 		return nil
 	})
-	packetConnection, err := listenConfig.ListenPacket(i.ctx, network, source.String())
+	i.tcNamespaceAccess.RLock()
+	defer i.tcNamespaceAccess.RUnlock()
+	if i.tcNamespace == nil || i.tcNamespace.Path() == "" {
+		return nil, nil, E.New("TC eBPF network namespace is closed")
+	}
+	packetConnection, err := listener.ListenNetworkNamespace(i.ctx, i.tcNamespace.Path(), func() (net.PacketConn, error) {
+		return listenConfig.ListenPacket(i.ctx, network, source.String())
+	})
 	if err != nil {
-		return nil, E.Cause(err, "bind TC eBPF UDP reply socket to ", source)
+		return nil, nil, E.Cause(err, "bind TC eBPF UDP reply socket to ", source)
 	}
 	udpConnection, loaded := packetConnection.(*net.UDPConn)
 	if !loaded {
 		_ = packetConnection.Close()
-		return nil, E.New("TC eBPF UDP reply socket has unexpected type")
+		return nil, nil, E.New("TC eBPF UDP reply socket has unexpected type")
 	}
-	return udpConnection, nil
+	var cleanup func()
+	if selfBypass != nil {
+		rawConn, rawErr := udpConnection.SyscallConn()
+		if rawErr != nil {
+			_ = packetConnection.Close()
+			return nil, nil, rawErr
+		}
+		registration, registerErr := selfBypass.RegisterSocket(rawConn)
+		if registerErr != nil {
+			_ = packetConnection.Close()
+			return nil, nil, E.Cause(registerErr, "register TC eBPF UDP reply socket")
+		}
+		cleanup = func() {
+			_ = selfBypass.UnregisterSocket(registration)
+		}
+	}
+	return udpConnection, cleanup, nil
 }

@@ -6,9 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-box/option"
-
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
+	"github.com/sagernet/sing-box/option"
 )
 
 func TestUpdateSharedRewriteFlowPressure(t *testing.T) {
@@ -23,7 +22,7 @@ func TestUpdateSharedRewriteFlowPressure(t *testing.T) {
 		t.Fatal("70% map usage did not enter pressure mode")
 	}
 	usage.Entries = 50
-	for expected := 1; expected < sharedFlowPressureExitRounds; expected++ {
+	for expected := uint32(1); expected < sharedFlowPressureExitRounds; expected++ {
 		active, rounds, entered, exited = updateSharedFlowPressure(active, rounds, usage)
 		if !active || rounds != expected || entered || exited {
 			t.Fatalf("unexpected pressure exit state at round %d", expected)
@@ -96,7 +95,7 @@ func TestSharedRewriteDiagnosticsDoesNotRaceWithClose(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range 2000 {
+		for round := 0; round < 2000; round++ {
 			inbound.Diagnostics()
 		}
 	}()

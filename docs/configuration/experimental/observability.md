@@ -12,8 +12,6 @@ Long-term time series are intended to be stored by Prometheus. sing-box keeps
 only a bounded in-memory connection ring and does not create, append to, or
 prune a local database file.
 
-TCP and UDP connections are published when the dial completes and the handshake is reported. Outbound chains record the actual group selections for that connection, including network-specific URLTest selections, and remain unchanged when a group switches later. Handlers without a handshake are tracked on their first traffic or close; failed dials retain the initial routing attribution. Kernel flows use the final outbound chosen by pre-match.
-
 ### Structure
 
 ```json
@@ -48,6 +46,9 @@ to the native sing-box API connection stream and OOM reports.
 #### recent_ttl
 
 Maximum age accepted by recent and Top-K queries. The default is `30m`.
+While observability is enabled, garbage collection only removes closed
+connections older than this duration from the shared history. The
+`recent_connections` capacity limit can still evict newer connections earlier.
 This is an in-memory query window, not a disk retention period. All values are
 lost when sing-box restarts.
 

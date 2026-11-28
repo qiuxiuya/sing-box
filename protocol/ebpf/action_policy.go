@@ -6,24 +6,8 @@ import (
 	"net/netip"
 	"sort"
 
-	E "github.com/sagernet/sing/common/exceptions"
-
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 )
-
-// validateActionPolicyScope keeps data-plane-specific mapping decisions in
-// sing-box. These fields have no corresponding map in the selected eBPF
-// paths, so silently passing them to sing-ebpf would turn a caller mistake
-// into an ignored policy.
-func validateActionPolicyScope(policy commonEBPF.ActionPolicy) error {
-	if len(policy.Local.SourceCIDR) > 0 || len(policy.Local.SourceMAC) > 0 {
-		return E.New("local eBPF action policy does not support source CIDR or MAC decisions")
-	}
-	if len(policy.Shared.UID) > 0 {
-		return E.New("shared eBPF action policy does not support UID decisions")
-	}
-	return nil
-}
 
 // compileProcessUIDPolicy converts sing-box's include/exclude/package result
 // into final UID actions for sing-ebpf. The library receives no selector
@@ -133,8 +117,6 @@ var eBPFPrivateDestinationPrefixes = []netip.Prefix{
 
 func (i *Inbound) compileActionPolicy() (commonEBPF.CompiledPolicy, error) {
 	policy := commonEBPF.ActionPolicy{
-		EnableTCP: i.enableTCP,
-		EnableUDP: i.enableUDP,
 		Local: commonEBPF.ActionScope{
 			Default: commonEBPF.DecisionIntercept,
 		},
@@ -155,25 +137,11 @@ func (i *Inbound) compileActionPolicy() (commonEBPF.CompiledPolicy, error) {
 			Start: uid.Start, End: uid.End, Action: commonEBPF.DecisionPass,
 		})
 	}
-	if i.localPolicy.BypassPrivateAddress {
-		for _, prefix := range eBPFPrivateDestinationPrefixes {
-			policy.Local.DestinationCIDR = append(policy.Local.DestinationCIDR, commonEBPF.CIDRDecision{
-				Prefix: prefix, Action: commonEBPF.DecisionPass,
-			})
-		}
-	}
-	if i.fakeIPIPv4Prefix.IsValid() {
-		policy.Local.DestinationCIDR = append(policy.Local.DestinationCIDR, commonEBPF.CIDRDecision{
-			Prefix: i.fakeIPIPv4Prefix, Action: commonEBPF.DecisionIntercept,
-		})
-	}
-	if i.fakeIPIPv6Prefix.IsValid() {
-		policy.Local.DestinationCIDR = append(policy.Local.DestinationCIDR, commonEBPF.CIDRDecision{
-			Prefix: i.fakeIPIPv6Prefix, Action: commonEBPF.DecisionIntercept,
-		})
-	}
-	appendPortDecisions(&policy.Local, i.localBypassPort, i.localDNSMode, i.enableTCP, i.enableUDP)
+	localFakeIPv4, localFakeIPv6 := i.fakeIPPrefixesForScope(false)
+	appendDestinationPolicy(&policy.Local, i.localPolicy.BypassPrivateAddress, i.localBypassPort, i.localDNSMode,
+		localFakeIPv4, localFakeIPv6, i.localBypassExclude, i.enableTCP, i.enableUDP)
 
+	policy.Shared.Default = sharedSourceDefault(len(i.sharedOptions.IncludeSourceCIDR), len(i.sharedIncludeMAC))
 	for _, prefix := range i.sharedOptions.IncludeSourceCIDR {
 		policy.Shared.SourceCIDR = append(policy.Shared.SourceCIDR, commonEBPF.CIDRDecision{
 			Prefix: prefix, Action: commonEBPF.DecisionIntercept,
@@ -194,30 +162,58 @@ func (i *Inbound) compileActionPolicy() (commonEBPF.CompiledPolicy, error) {
 			Address: address, Action: commonEBPF.DecisionPass,
 		})
 	}
-	if i.sharedBypassPrivate {
-		for _, prefix := range eBPFPrivateDestinationPrefixes {
-			policy.Shared.DestinationCIDR = append(policy.Shared.DestinationCIDR, commonEBPF.CIDRDecision{
-				Prefix: prefix, Action: commonEBPF.DecisionPass,
-			})
-		}
-	}
-	if i.fakeIPIPv4Prefix.IsValid() {
-		policy.Shared.DestinationCIDR = append(policy.Shared.DestinationCIDR, commonEBPF.CIDRDecision{
-			Prefix: i.fakeIPIPv4Prefix, Action: commonEBPF.DecisionIntercept,
-		})
-	}
-	if i.fakeIPIPv6Prefix.IsValid() {
-		policy.Shared.DestinationCIDR = append(policy.Shared.DestinationCIDR, commonEBPF.CIDRDecision{
-			Prefix: i.fakeIPIPv6Prefix, Action: commonEBPF.DecisionIntercept,
-		})
-	}
-	appendPortDecisions(&policy.Shared, i.sharedBypassPort, i.sharedDNSMode, i.enableTCP, i.enableUDP)
+	sharedFakeIPv4, sharedFakeIPv6 := i.fakeIPPrefixesForScope(true)
+	appendDestinationPolicy(&policy.Shared, i.sharedBypassPrivate, i.sharedBypassPort, i.sharedDNSMode,
+		sharedFakeIPv4, sharedFakeIPv6, i.sharedBypassExclude, i.enableTCP, i.enableUDP)
 	i.localInitialDestinations = destinationPassDecisions(policy.Local.DestinationCIDR)
 	i.sharedInitialDestinations = destinationPassDecisions(policy.Shared.DestinationCIDR)
-	if err := validateActionPolicyScope(policy); err != nil {
-		return commonEBPF.CompiledPolicy{}, err
-	}
 	return commonEBPF.CompileActionPolicy(policy)
+}
+
+// fakeIPPrefixesForScope keeps FakeIP force-intercept entries only when a
+// lower-priority pass policy could otherwise let them through. A default
+// intercept decision already handles FakeIP without touching an LPM trie.
+// Configured eBPF bypass rule-sets are included even while empty because they
+// may publish pass CIDRs after a runtime refresh.
+func (i *Inbound) fakeIPPrefixesForScope(shared bool) (netip.Prefix, netip.Prefix) {
+	if (shared && !i.sharedEnabled) || (!shared && !i.localEnabled) ||
+		(!i.fakeIPIPv4Prefix.IsValid() && !i.fakeIPIPv6Prefix.IsValid()) ||
+		!i.fakeIPForceInterceptRequired(shared) {
+		return netip.Prefix{}, netip.Prefix{}
+	}
+	return i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix
+}
+
+func (i *Inbound) fakeIPForceInterceptRequired(shared bool) bool {
+	if !i.fakeIPIPv4Prefix.IsValid() && !i.fakeIPIPv6Prefix.IsValid() {
+		return false
+	}
+	if i.fakeIPICMPReply {
+		return true
+	}
+	if shared {
+		return i.sharedBypassPrivate ||
+			len(i.sharedOptions.IncludeSourceCIDR) > 0 ||
+			len(i.sharedOptions.ExcludeSourceCIDR) > 0 ||
+			len(i.sharedIncludeMAC) > 0 ||
+			len(i.sharedExcludeMAC) > 0 ||
+			len(i.sharedBypassPort) > 0 ||
+			i.sharedDNSMode == dnsModeOff ||
+			len(i.sharedBypassRules.ruleSets) > 0
+	}
+	return i.localPolicy.BypassPrivateAddress ||
+		i.localPolicy.IncludeUIDConfigured ||
+		len(i.localPolicy.ExcludeUID) > 0 ||
+		len(i.localBypassPort) > 0 ||
+		i.localDNSMode == dnsModeOff ||
+		len(i.localBypassRules.ruleSets) > 0
+}
+
+func sharedSourceDefault(includeCIDRs, includeMACs int) commonEBPF.Decision {
+	if includeCIDRs > 0 || includeMACs > 0 {
+		return commonEBPF.DecisionPass
+	}
+	return commonEBPF.DecisionIntercept
 }
 
 func destinationPassDecisions(decisions []commonEBPF.CIDRDecision) []commonEBPF.CIDRDecision {
@@ -228,6 +224,44 @@ func destinationPassDecisions(decisions []commonEBPF.CIDRDecision) []commonEBPF.
 		}
 	}
 	return result
+}
+
+// appendDestinationPolicy is deliberately shared by local and shared data
+// planes. Their steering selectors differ, but private-address, FakeIP,
+// bypass_exclude, and destination-port semantics must remain identical when
+// the corresponding options are the same.
+func appendDestinationPolicy(
+	scope *commonEBPF.ActionScope,
+	bypassPrivate bool,
+	bypassPorts []portRange,
+	dnsMode string,
+	fakeIPv4, fakeIPv6 netip.Prefix,
+	bypassExclude []netip.Prefix,
+	enableTCP, enableUDP bool,
+) {
+	if bypassPrivate {
+		for _, prefix := range eBPFPrivateDestinationPrefixes {
+			scope.DestinationCIDR = append(scope.DestinationCIDR, commonEBPF.CIDRDecision{
+				Prefix: prefix, Action: commonEBPF.DecisionPass,
+			})
+		}
+	}
+	for _, prefix := range bypassExclude {
+		scope.DestinationCIDR = append(scope.DestinationCIDR, commonEBPF.CIDRDecision{
+			Prefix: prefix, Action: commonEBPF.DecisionIntercept,
+		})
+	}
+	if fakeIPv4.IsValid() {
+		scope.DestinationCIDR = append(scope.DestinationCIDR, commonEBPF.CIDRDecision{
+			Prefix: fakeIPv4, Action: commonEBPF.DecisionIntercept,
+		})
+	}
+	if fakeIPv6.IsValid() {
+		scope.DestinationCIDR = append(scope.DestinationCIDR, commonEBPF.CIDRDecision{
+			Prefix: fakeIPv6, Action: commonEBPF.DecisionIntercept,
+		})
+	}
+	appendPortDecisions(scope, bypassPorts, dnsMode, enableTCP, enableUDP)
 }
 
 func appendPortDecisions(scope *commonEBPF.ActionScope, bypass []portRange, dnsMode string, enableTCP, enableUDP bool) {
@@ -251,15 +285,14 @@ func appendPortDecisions(scope *commonEBPF.ActionScope, bypass []portRange, dnsM
 			}
 		}
 	}
-	switch dnsMode {
-	case dnsModeHijack:
+	if dnsMode == dnsModeHijack || dnsMode == dnsModeRespectPolicy {
 		if enableTCP {
-			scope.DestinationPort = append(scope.DestinationPort, commonEBPF.PortDecision{Protocol: commonEBPF.ProtocolTCP, Port: 53, Action: commonEBPF.DecisionIntercept})
+			scope.DestinationPort = append(scope.DestinationPort, commonEBPF.PortDecision{Protocol: commonEBPF.ProtocolTCP, Port: 53, Action: commonEBPF.DecisionIntercept, AfterSelectors: dnsMode == dnsModeRespectPolicy})
 		}
 		if enableUDP {
-			scope.DestinationPort = append(scope.DestinationPort, commonEBPF.PortDecision{Protocol: commonEBPF.ProtocolUDP, Port: 53, Action: commonEBPF.DecisionIntercept})
+			scope.DestinationPort = append(scope.DestinationPort, commonEBPF.PortDecision{Protocol: commonEBPF.ProtocolUDP, Port: 53, Action: commonEBPF.DecisionIntercept, AfterSelectors: dnsMode == dnsModeRespectPolicy})
 		}
-	case dnsModeOff:
+	} else if dnsMode == dnsModeOff {
 		if enableTCP {
 			scope.DestinationPort = append(scope.DestinationPort, commonEBPF.PortDecision{Protocol: commonEBPF.ProtocolTCP, Port: 53, Action: commonEBPF.DecisionPass})
 		}

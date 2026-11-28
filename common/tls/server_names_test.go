@@ -47,3 +47,62 @@ func TestServerNamesPolicy(t *testing.T) {
 	})
 	require.EqualError(t, err, "server_name and server_names cannot be configured at the same time")
 }
+
+type stubACMEProvider struct {
+	protos []string
+}
+
+func (p *stubACMEProvider) Start() error                                               { return nil }
+func (p *stubACMEProvider) Close() error                                               { return nil }
+func (p *stubACMEProvider) GetCertificate(*stdtls.ClientHelloInfo) (*stdtls.Certificate, error) {
+	return nil, nil
+}
+func (p *stubACMEProvider) GetACMENextProtos() []string { return p.protos }
+
+func TestServerNamesPolicyWithACMEALPN(t *testing.T) {
+	config, err := NewSTDServer(context.Background(), logger.NOP(), option.InboundTLSOptions{
+		Enabled:          true,
+		Insecure:         true,
+		ALPN:             []string{"h2", "http/1.1"},
+		ServerNames:      []string{"allowed.example"},
+		RejectUnknownSNI: true,
+	})
+	require.NoError(t, err)
+	stdServer := config.(*STDServerConfig)
+	stdServer.certificateProvider = &stubACMEProvider{protos: []string{"acme-tls/1"}}
+
+	stdConfig, err := config.STDConfig()
+	require.NoError(t, err)
+
+	// Listed SNI + pure acme-tls/1 challenge gets cloned config with acme-tls/1 ALPN.
+	acmeCfg, err := stdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{
+		ServerName:      "allowed.example",
+		SupportedProtos: []string{"acme-tls/1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"acme-tls/1"}, acmeCfg.NextProtos)
+	require.Equal(t, []string{"h2", "http/1.1"}, stdConfig.NextProtos)
+
+	// Listed SNI + mixed ALPN stays on normal listener ALPN.
+	mixedCfg, err := stdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{
+		ServerName:      "allowed.example",
+		SupportedProtos: []string{"acme-tls/1", "h2"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"h2", "http/1.1"}, mixedCfg.NextProtos)
+
+	// Unlisted SNI + pure acme-tls/1 is rejected by SNI whitelist before ACME branch.
+	_, err = stdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{
+		ServerName:      "unlisted.example",
+		SupportedProtos: []string{"acme-tls/1"},
+	})
+	require.Error(t, err)
+
+	// Listed SNI + normal h2 after ACME challenge keeps normal ALPN.
+	normalCfg, err := stdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{
+		ServerName:      "allowed.example",
+		SupportedProtos: []string{"h2"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"h2", "http/1.1"}, normalCfg.NextProtos)
+}

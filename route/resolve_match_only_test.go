@@ -31,6 +31,19 @@ func TestResolveMatchOnlyPreservesDialAddresses(t *testing.T) {
 	require.Equal(t, dialAddresses, metadata.DestinationAddresses)
 	require.Equal(t, dns.addresses, metadata.CacheIPs)
 	require.Equal(t, uint8(4), metadata.IPVersion)
+
+	cacheCIDR, err := R.NewIPCIDRItem(false, []string{"10.0.0.0/8"})
+	require.NoError(t, err)
+	require.True(t, cacheCIDR.Match(&metadata))
+
+	dialCIDR, err := R.NewIPCIDRItem(false, []string{"192.0.2.0/24"})
+	require.NoError(t, err)
+	require.True(t, dialCIDR.Match(&metadata))
+
+	otherCIDR, err := R.NewIPCIDRItem(false, []string{"203.0.113.0/24"})
+	require.NoError(t, err)
+	require.False(t, otherCIDR.Match(&metadata))
+
 	dns.addresses = append(dns.addresses, netip.MustParseAddr("2001:db8::1"))
 	require.NoError(t, router.actionResolve(context.Background(), &metadata, &R.RuleActionResolve{MatchOnly: true}))
 	require.Zero(t, metadata.IPVersion)

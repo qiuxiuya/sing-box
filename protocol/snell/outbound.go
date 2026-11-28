@@ -36,6 +36,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 type Outbound struct {
 	outbound.Adapter
+	reuse         bool
 	logger        logger.ContextLogger
 	dialer        N.Dialer
 	tcpDialer     N.Dialer
@@ -50,12 +51,18 @@ type Outbound struct {
 	quicDestSeq   atomic.Uint64
 }
 
-var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+var (
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+)
 
 type snellClient interface {
 	snellprotocol.Method
 	DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error)
 	Reset()
+	SetKeepIdleConnections(keep bool)
+	CloseIdleConnections()
 	Close() error
 }
 
@@ -139,10 +146,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		psk:           []byte(options.PSK),
 		userKey:       []byte(options.UserKey),
 		version:       version,
+		reuse:         options.Reuse,
 		quicProxyMode: version == 5 || version == 6 && options.V6Options.QUICProxyMode,
-	}
-	if outbound.quicProxyMode {
-		outbound.quicDestCache = expiringmap.New[quicDestCacheKey, uint64](quicDestCacheTTL)
 	}
 	return outbound, nil
 }
@@ -197,6 +202,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			}
 			return h.legacy.DialContext(ctx, conn, destination), nil
 		}
+		if h.reuse {
+			return h.client.DialContext(adapter.ContextForMultiplexSession(ctx), destination)
+		}
 		return h.client.DialContext(ctx, destination)
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
@@ -229,16 +237,6 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	if h.client != nil {
 		h.client.Reset()
 	}
-}
-
-func (h *Outbound) Close() error {
-	if h.quicDestCache != nil {
-		h.quicDestCache.Close()
-	}
-	if h.client == nil {
-		return nil
-	}
-	return h.client.Close()
 }
 
 type simpleObfsDialer struct {
@@ -286,6 +284,36 @@ const quicDestCacheTTL = 5 * time.Minute
 type quicDestCacheKey struct {
 	source      M.Socksaddr
 	destination M.Socksaddr
+}
+
+func (h *Outbound) MultiplexEnabled() bool {
+	return h.reuse
+}
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	if h.client != nil {
+		h.client.SetKeepIdleConnections(keep)
+	}
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	if h.client != nil {
+		h.client.CloseIdleConnections()
+	}
+}
+
+func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateInitialize {
+		return nil
+	}
+	if h.client != nil {
+		scope.Add(h.client.Close)
+	}
+	if h.quicProxyMode {
+		h.quicDestCache = expiringmap.New[quicDestCacheKey, uint64](quicDestCacheTTL)
+		scope.Add(func() error { h.quicDestCache.Close(); return nil })
+	}
+	return nil
 }
 
 func (h *Outbound) isRecentQUICDest(source M.Socksaddr, destination M.Socksaddr) bool {
@@ -399,6 +427,8 @@ func (c *quicProxyLazyPacketConn) initialize(payload []byte) {
 			_ = c.conn.SetWriteDeadline(c.writeDeadline)
 		}
 	}
+	c.readTimer.Set(time.Time{})
+	c.writeTimer.Set(time.Time{})
 	close(c.initDone)
 	c.deadlineAccess.Unlock()
 	if c.closeRequested.Load() {
@@ -472,6 +502,11 @@ func (c *quicProxyLazyPacketConn) writeError() error {
 	default:
 	}
 	select {
+	case <-c.initDone:
+		return nil
+	default:
+	}
+	select {
 	case <-c.writeTimer.Wait():
 		return os.ErrDeadlineExceeded
 	default:
@@ -530,10 +565,14 @@ func (c *quicProxyLazyPacketConn) readConn() (net.PacketConn, error) {
 	}
 	select {
 	case <-c.initDone:
-	case <-c.closed:
-		return nil, net.ErrClosed
-	case <-c.readTimer.Wait():
-		return nil, os.ErrDeadlineExceeded
+	default:
+		select {
+		case <-c.initDone:
+		case <-c.closed:
+			return nil, net.ErrClosed
+		case <-c.readTimer.Wait():
+			return nil, os.ErrDeadlineExceeded
+		}
 	}
 	select {
 	case <-c.closed:
@@ -619,6 +658,8 @@ func (c *quicProxyLazyPacketConn) Close() error {
 	c.cancel()
 	c.deadlineAccess.Lock()
 	initializing := c.initializing
+	c.readTimer.Set(time.Time{})
+	c.writeTimer.Set(time.Time{})
 	c.deadlineAccess.Unlock()
 	if initializing != nil {
 		_ = initializing.Close()

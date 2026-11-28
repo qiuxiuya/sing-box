@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -55,7 +56,7 @@ type RuleItem interface {
 }
 
 func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options option.DefaultRule) (*DefaultRule, error) {
-	action, err := NewRuleAction(ctx, logger, options.RuleAction)
+	action, err := NewRuleAction(logger, options.RuleAction)
 	if err != nil {
 		return nil, E.Cause(err, "action")
 	}
@@ -64,7 +65,8 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		abstractDefaultRule{
 			domainMatchStrategy: C.DomainMatchStrategy(options.DomainMatchStrategy),
 			abstractRule: abstractRule{
-				uuid: id.String(),
+				uuid:    id.String(),
+				history: service.PtrFromContext[urltest.HistoryStorage](ctx),
 			},
 			invert: options.Invert,
 			action: action,
@@ -107,6 +109,11 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 	}
 	if len(options.Client) > 0 {
 		item := NewClientItem(options.Client)
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
+	if options.DomainIsECH {
+		item := domainIsECHItem{}
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
@@ -233,8 +240,8 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
-	if len(options.ClashMode) > 0 {
-		item := NewClashModeItem(ctx, options.ClashMode)
+	if clashModes := option.NormalizeClashModes(options.ClashMode); len(clashModes) > 0 {
+		item := NewClashModeItem(ctx, clashModes)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
@@ -316,7 +323,7 @@ type LogicalRule struct {
 }
 
 func NewLogicalRule(ctx context.Context, logger log.ContextLogger, options option.LogicalRule) (*LogicalRule, error) {
-	action, err := NewRuleAction(ctx, logger, options.RuleAction)
+	action, err := NewRuleAction(logger, options.RuleAction)
 	if err != nil {
 		return nil, E.Cause(err, "action")
 	}
@@ -324,7 +331,8 @@ func NewLogicalRule(ctx context.Context, logger log.ContextLogger, options optio
 	rule := &LogicalRule{
 		abstractLogicalRule{
 			abstractRule: abstractRule{
-				uuid: id.String(),
+				uuid:    id.String(),
+				history: service.PtrFromContext[urltest.HistoryStorage](ctx),
 			},
 			rules:               make([]adapter.HeadlessRule, len(options.Rules)),
 			domainMatchStrategy: C.DomainMatchStrategy(options.DomainMatchStrategy),

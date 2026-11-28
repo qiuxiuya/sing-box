@@ -3,9 +3,11 @@ package observability
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,7 +106,7 @@ func TestHandlerAcceptsMountedPrefix(t *testing.T) {
 }
 
 func TestConfigurationLimits(t *testing.T) {
-	traffic := trafficcontrol.NewManager(nil)
+	traffic := trafficcontrol.NewManager()
 	_, err := New(context.Background(), log.NewNOPFactory().NewLogger("test"), traffic, option.ObservabilityOptions{
 		RecentConnections: MaxRecentConnections + 1,
 	})
@@ -136,6 +138,85 @@ func TestConnectionCursorPagination(t *testing.T) {
 
 	_, err = paginateConnections(connections, "invalid", 2, true)
 	require.Error(t, err)
+}
+
+func TestRecentConnectionsDefaultLimitRespectsSmallCapacity(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
+	require.NoError(t, traffic.Start(adapter.StartStateInitialize, scope))
+	t.Cleanup(func() { _ = scope.Close() })
+
+	manager, err := New(context.Background(), log.NewNOPFactory().NewLogger("test"), traffic, option.ObservabilityOptions{
+		RecentConnections: 10,
+	})
+	require.NoError(t, err)
+
+	// Omitted limit must default to min(100, recent_connections) == 10 and succeed with 200.
+	request := httptest.NewRequest(http.MethodGet, "/connections/recent", nil)
+	response := httptest.NewRecorder()
+	manager.Handler().ServeHTTP(response, request)
+	require.Equal(t, http.StatusOK, response.Code)
+
+	// Explicit limit > recent_connections must still be rejected with 400.
+	overRequest := httptest.NewRequest(http.MethodGet, "/connections/recent?limit=11", nil)
+	overResponse := httptest.NewRecorder()
+	manager.Handler().ServeHTTP(overResponse, overRequest)
+	require.Equal(t, http.StatusBadRequest, overResponse.Code)
+}
+
+type stubObsOutbound struct {
+	adapter.Outbound
+}
+
+func (stubObsOutbound) Type() string { return "direct" }
+func (stubObsOutbound) Tag() string  { return "direct" }
+
+func TestConcurrentCloseAndActiveReadHasNoClosedAtRace(t *testing.T) {
+	traffic := trafficcontrol.NewManager()
+	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
+	require.NoError(t, traffic.Start(adapter.StartStateInitialize, scope))
+	t.Cleanup(func() { _ = scope.Close() })
+
+	manager, err := New(context.Background(), log.NewNOPFactory().NewLogger("test"), traffic, option.ObservabilityOptions{
+		RecentConnections: 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, manager.Start(adapter.StartStateStart, scope))
+
+	const n = 50
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range n {
+			c1, c2 := net.Pipe()
+			tracked := traffic.RoutedConnection(context.Background(), c1, adapter.InboundContext{
+				Network:       "tcp",
+				Source:        M.ParseSocksaddr("192.0.2.1:1000"),
+				Destination:   M.ParseSocksaddr("198.51.100.2:443"),
+				OutboundChain: []adapter.Outbound{stubObsOutbound{}},
+			}, nil, stubObsOutbound{})
+			_ = tracked.Close()
+			_ = c2.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		concreteManager := manager.(*Manager)
+		for range n {
+			page, pageErr := concreteManager.activeConnections("", 100)
+			require.NoError(t, pageErr)
+			for _, conn := range page.Data {
+				require.True(t, conn.ClosedAt.IsZero(), "active connection snapshot must never observe ClosedAt")
+			}
+		}
+	}()
+	wg.Wait()
+
+	closed := traffic.ClosedConnections()
+	for i := 1; i < len(closed); i++ {
+		require.False(t, closed[i].ClosedAt.Before(closed[i-1].ClosedAt), "closed connection timestamps must be non-decreasing")
+	}
 }
 
 func TestConnectionCursorStableWhenNewItemArrives(t *testing.T) {
@@ -226,7 +307,7 @@ func BenchmarkTopDimensionHeap(b *testing.B) {
 
 func newTestManager(t *testing.T, exposeSensitive bool) *Manager {
 	t.Helper()
-	service, err := New(context.Background(), log.NewNOPFactory().NewLogger("test"), trafficcontrol.NewManager(nil), option.ObservabilityOptions{
+	service, err := New(context.Background(), log.NewNOPFactory().NewLogger("test"), trafficcontrol.NewManager(), option.ObservabilityOptions{
 		ExposeSensitive: exposeSensitive,
 	})
 	require.NoError(t, err)

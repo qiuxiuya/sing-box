@@ -54,7 +54,7 @@ type CacheFile interface {
 }
 
 type SavedBinary struct {
-	// Hash is stored only by the private cache envelope.
+	// Hash is stored only by the branch-private cache envelope.
 	Hash        hash.HashType
 	Content     []byte
 	LastUpdated time.Time
@@ -158,8 +158,21 @@ func (s *SavedBinary) UnmarshalBinary(data []byte) error {
 
 type OutboundGroup interface {
 	Outbound
-	Now() string
 	All() []string
+	Selected(network string) Outbound
+	AttachConnection(closer io.Closer) (detach func())
+}
+
+// ConnectionOutboundGroup selects a member for a particular connection rather
+// than exposing a single globally selected member.
+type ConnectionOutboundGroup interface {
+	OutboundGroup
+	SelectConnection(metadata *InboundContext) Outbound
+}
+
+// ConnectionFailureListener is notified when dialing a resolved outbound chain fails.
+type ConnectionFailureListener interface {
+	OnConnectionFailure(ctx context.Context)
 }
 
 type PreMatchOutboundGroup interface {
@@ -177,10 +190,6 @@ type URLTestGroup interface {
 }
 
 type LoadBalanceGroup interface {
-	OutboundGroup
+	ConnectionOutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)
-}
-
-type SelectorGroup interface {
-	Selected() Outbound
 }

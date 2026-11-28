@@ -2,21 +2,21 @@ package group
 
 import (
 	"context"
+	"io"
 	"net"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
-	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -29,16 +29,14 @@ func RegisterSelector(registry *outbound.Registry) {
 }
 
 var (
-	_ adapter.PreMatchOutboundGroup   = (*Selector)(nil)
-	_ adapter.ConnectionHandler       = (*Selector)(nil)
-	_ adapter.PacketConnectionHandler = (*Selector)(nil)
+	_ adapter.PreMatchOutboundGroup = (*Selector)(nil)
+	_ adapter.Referrer              = (*Selector)(nil)
 )
 
 type Selector struct {
 	outbound.Adapter
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
-	connection                   adapter.ConnectionManager
 	logger                       logger.ContextLogger
 	tags                         []string
 	defaultTag                   string
@@ -58,6 +56,14 @@ type Selector struct {
 	exclude         *regexp.Regexp
 	include         *regexp.Regexp
 	useAllProviders bool
+
+	// preferredTag and initialSelection are guarded by providerAccess.
+	// preferredTag is the last explicit selection, restored from the cache file
+	// or set by SelectOutbound, and wins whenever it is a member of the group.
+	preferredTag string
+	// initialSelection stays set until providers finish their first load, so the
+	// bootstrap selection made in Start does not shadow a default from a provider.
+	initialSelection bool
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
@@ -65,7 +71,6 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
-		connection:                   service.FromContext[adapter.ConnectionManager](ctx),
 		logger:                       logger,
 		tags:                         options.Outbounds,
 		defaultTag:                   options.Default,
@@ -83,7 +88,28 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		include:         (*regexp.Regexp)(options.Include),
 		useAllProviders: options.UseAllProviders,
 	}
+	for i, tag := range outbound.tags {
+		if slices.Contains(outbound.tags[:i], tag) {
+			return nil, E.New("duplicate tag: ", tag)
+		}
+	}
 	return outbound, nil
+}
+
+func (s *Selector) Dependencies() []string {
+	var providerTags []string
+	if !s.useAllProviders {
+		providerTags = s.providerTags
+	}
+	return providerDependencies(
+		s.Tag(),
+		s.Adapter.Dependencies(),
+		s.provider,
+		providerTags,
+		s.useAllProviders,
+		s.exclude,
+		s.include,
+	)
 }
 
 func (s *Selector) Network() []string {
@@ -94,7 +120,27 @@ func (s *Selector) Network() []string {
 	return selected.Network()
 }
 
-func (s *Selector) Start() error {
+func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateStart:
+		if err := s.start(scope); err != nil {
+			return err
+		}
+		if notifier, ok := s.provider.(adapter.ProviderStartNotifier); ok && len(s.providerTags) > 0 {
+			notifier.OnProvidersStarted(func() {
+				if scope.Context().Err() == nil {
+					s.finalizeProviderSelection()
+				}
+			})
+		}
+	case adapter.StartStatePostStart:
+		// Provider managers without a startup notification use the lifecycle stage.
+		s.finalizeProviderSelection()
+	}
+	return nil
+}
+
+func (s *Selector) start(scope *adapter.Scope) error {
 	s.providerAccess.Lock()
 	defer s.providerAccess.Unlock()
 	if s.useAllProviders {
@@ -113,48 +159,60 @@ func (s *Selector) Start() error {
 			s.providers[tag] = provider
 		}
 	}
-	tags := slices.Clone(s.Dependencies())
-	if len(tags)+len(s.providerTags) == 0 {
+	directTags := s.Adapter.Dependencies()
+	if len(directTags)+len(s.providerTags) == 0 {
 		return E.New("missing outbound and provider tags")
 	}
-	outboundByTag := make(map[string]adapter.Outbound, len(tags))
-	for i, tag := range tags {
-		detour, loaded := s.outbound.Outbound(tag)
-		if !loaded {
-			return E.New("outbound ", i, " not found: ", tag)
-		}
-		outboundByTag[tag] = detour
+	// Register before collecting: an update racing with Start waits for
+	// providerAccess and is applied on top of the snapshot below.
+	for _, providerTag := range s.providerTags {
+		p := s.providers[providerTag]
+		element := p.RegisterCallback(s.onProviderUpdated)
+		scope.Add(func() error { p.UnregisterCallback(element); return nil })
 	}
-	if len(tags) == 0 {
-		detour, loaded := s.outbound.Outbound("Compatible")
-		if !loaded {
-			return E.New("fallback outbound not found: Compatible")
-		}
-		tags = append(tags, detour.Tag())
-		outboundByTag[detour.Tag()] = detour
-	}
-	selected, err := s.outboundSelect(outboundByTag, tags)
+	// Outbounds a provider already holds (inline providers, or providers loaded
+	// before this group was created) are members from the start.
+	tags, outbounds, outboundsCache, err := collectProviderOutbounds(
+		s.Tag(),
+		"",
+		directTags,
+		s.outbound,
+		s.providers,
+		s.providerTags,
+		s.outboundsCache,
+		s.exclude,
+		s.include,
+	)
 	if err != nil {
 		return err
 	}
+	outboundByTag := make(map[string]adapter.Outbound, len(outbounds))
+	for _, detour := range outbounds {
+		outboundByTag[detour.Tag()] = detour
+	}
+	if s.Tag() != "" {
+		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+		if cacheFile != nil {
+			s.preferredTag = cacheFile.LoadSelected(s.Tag())
+		}
+	}
+	// Static selectors have always accepted a restored selection even when
+	// their configured default no longer exists.
+	if _, restored := outboundByTag[s.preferredTag]; len(s.providerTags) != 0 || !restored {
+		err = s.checkDefault(directTags)
+		if err != nil {
+			return err
+		}
+	}
+	// Other provider outbounds arrive through callbacks after Start, so the
+	// selection made here may only be a bootstrap until the providers have loaded.
+	s.initialSelection = len(s.providerTags) > 0
+	selected := s.outboundSelect(outboundByTag, tags)
 	s.stateAccess.Lock()
-	s.tags, s.outbounds = tags, outboundByTag
+	s.tags, s.outbounds, s.outboundsCache = tags, outboundByTag, outboundsCache
 	s.selected.Store(selected)
 	s.stateAccess.Unlock()
-	for _, providerTag := range s.providerTags {
-		s.providers[providerTag].RegisterCallback(s.onProviderUpdated)
-	}
 	return nil
-}
-
-func (s *Selector) Now() string {
-	selected := s.selected.Load()
-	if selected == nil {
-		s.stateAccess.RLock()
-		defer s.stateAccess.RUnlock()
-		return s.tags[0]
-	}
-	return selected.Tag()
 }
 
 func (s *Selector) All() []string {
@@ -163,8 +221,24 @@ func (s *Selector) All() []string {
 	return slices.Clone(s.tags)
 }
 
-func (s *Selector) Selected() adapter.Outbound {
+func (s *Selector) Selected(network string) adapter.Outbound {
 	return s.selected.Load()
+}
+
+func (s *Selector) AttachConnection(closer io.Closer) func() {
+	return s.interruptGroup.Add(closer, true)
+}
+
+func (s *Selector) References() ([]string, []string) {
+	selected := s.selected.Load()
+	if selected == nil {
+		tags := s.All()
+		if len(tags) == 0 {
+			return nil, nil
+		}
+		return tags[:1], nil
+	}
+	return []string{selected.Tag()}, nil
 }
 
 func (s *Selector) SelectPreMatchOutbound(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
@@ -180,6 +254,7 @@ func (s *Selector) SelectOutbound(tag string) bool {
 		s.providerAccess.Unlock()
 		return false
 	}
+	s.preferredTag = tag
 	if s.selected.Swap(detour) == detour {
 		s.providerAccess.Unlock()
 		return true
@@ -202,63 +277,33 @@ func (s *Selector) SelectOutbound(tag string) bool {
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	selected := s.selected.Load()
-	conn, err := selected.DialContext(ctx, network, destination)
+	conn, err := s.selected.Load().DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(trafficcontrol.TrackOutboundConn(conn, s, selected), interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	selected := s.selected.Load()
-	conn, err := selected.ListenPacket(ctx, destination)
+	conn, err := s.selected.Load().ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(trafficcontrol.TrackOutboundPacketConn(conn, s, selected), interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 }
 
-func (s *Selector) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	selected := s.selected.Load()
-	if outboundHandler, isHandler := selected.(adapter.ConnectionHandler); isHandler {
-		// Handler delegation bypasses DialContext, so track the incoming connection instead.
-		conn = s.interruptGroup.NewConn(conn, true, interrupt.IsResourceDownloadFromContext(ctx))
-		outboundHandler.NewConnection(ctx, trafficcontrol.TrackOutboundHandlerConn(conn, s, selected), metadata, onClose)
-	} else {
-		s.connection.NewConnection(ctx, s, conn, metadata, onClose)
-	}
-}
-
-func (s *Selector) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	selected := s.selected.Load()
-	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandler); isHandler {
-		// Handler delegation bypasses ListenPacket, so track the incoming connection instead.
-		conn = bufio.NewPacketConn(s.interruptGroup.NewPacketConn(bufio.NewNetPacketConn(conn), true, interrupt.IsResourceDownloadFromContext(ctx)))
-		outboundHandler.NewPacketConnection(ctx, trafficcontrol.TrackOutboundHandlerPacketConn(conn, s, selected), metadata, onClose)
-	} else {
-		s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
-	}
-}
-
-func RealTag(outboundManager adapter.OutboundManager, detour adapter.Outbound) string {
-	tag := detour.Tag()
+func RealTag(detour adapter.Outbound, network string) string {
 	for {
+		if _, isLoadBalance := detour.(adapter.LoadBalanceGroup); isLoadBalance {
+			return detour.Tag()
+		}
 		group, isGroup := detour.(adapter.OutboundGroup)
 		if !isGroup {
-			return tag
+			return detour.Tag()
 		}
-		now := group.Now()
-		if now == "" {
-			return tag
-		}
-		tag = now
-		var loaded bool
-		detour, loaded = outboundManager.Outbound(tag)
-		if !loaded {
-			return tag
+		detour = group.Selected(network)
+		if detour == nil {
+			return ""
 		}
 	}
 }
@@ -266,8 +311,9 @@ func RealTag(outboundManager adapter.OutboundManager, detour adapter.Outbound) s
 func (s *Selector) onProviderUpdated(tag string) error {
 	s.providerAccess.Lock()
 	tags, outbounds, outboundsCache, err := collectProviderOutbounds(
+		s.Tag(),
 		tag,
-		s.Dependencies(),
+		s.Adapter.Dependencies(),
 		s.outbound,
 		s.providers,
 		s.providerTags,
@@ -284,17 +330,19 @@ func (s *Selector) onProviderUpdated(tag string) error {
 		outboundByTag[detour.Tag()] = detour
 	}
 	s.stateAccess.Lock()
-	detour, err := s.outboundSelect(outboundByTag, tags)
-	if err != nil {
-		s.stateAccess.Unlock()
-		s.providerAccess.Unlock()
-		return err
-	}
+	detour := s.outboundSelect(outboundByTag, tags)
 	s.tags, s.outbounds, s.outboundsCache = tags, outboundByTag, outboundsCache
 	previous := s.selected.Swap(detour)
 	s.stateAccess.Unlock()
+	initialSelection := s.initialSelection
 	s.providerAccess.Unlock()
 	if previous != detour {
+		// The implicit Compatible fallback leaving the group is not worth a warning.
+		if !initialSelection && previous != nil && previous.Tag() != "Compatible" {
+			if _, loaded := outboundByTag[previous.Tag()]; !loaded {
+				s.logger.Warn("selected outbound removed: ", previous.Tag(), ", switch to ", detour.Tag())
+			}
+		}
 		s.interruptGroup.Interrupt(s.interruptExternalConnections)
 		if s.history != nil {
 			s.history.NotifyUpdated()
@@ -303,27 +351,77 @@ func (s *Selector) onProviderUpdated(tag string) error {
 	return nil
 }
 
-func (s *Selector) outboundSelect(outbounds map[string]adapter.Outbound, tags []string) (adapter.Outbound, error) {
-	if s.Tag() != "" {
-		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
-		if cacheFile != nil {
-			selected := cacheFile.LoadSelected(s.Tag())
-			if selected != "" {
-				detour, loaded := outbounds[selected]
-				if loaded {
-					return detour, nil
-				}
-			}
+// finalizeProviderSelection ends the initial selection phase once providers
+// have finished their first load. A default that is still missing is reported
+// instead of failing, because provider outbounds come from external data.
+func (s *Selector) finalizeProviderSelection() {
+	s.providerAccess.Lock()
+	defer s.providerAccess.Unlock()
+	if !s.initialSelection {
+		return
+	}
+	s.initialSelection = false
+	if s.defaultTag == "" {
+		return
+	}
+	s.stateAccess.RLock()
+	_, loaded := s.outbounds[s.defaultTag]
+	s.stateAccess.RUnlock()
+	selected := s.selected.Load()
+	if loaded || selected == nil {
+		return
+	}
+	s.logger.Warn("default outbound not found after loading providers: ", s.defaultTag, ", use ", selected.Tag())
+}
+
+// checkDefault rejects default tags that can never become a member: provider
+// outbounds are always tagged "<provider tag>/<outbound tag>" and filtered by
+// exclude and include, so only a missing provider outbound is left to runtime.
+func (s *Selector) checkDefault(directTags []string) error {
+	if s.defaultTag == "" || slices.Contains(directTags, s.defaultTag) {
+		return nil
+	}
+	if len(s.providerTags) == 0 {
+		return E.New("default outbound not found: ", s.defaultTag)
+	}
+	// A provider-only selector includes Compatible whenever it has no members.
+	if len(directTags) == 0 && s.defaultTag == "Compatible" {
+		return nil
+	}
+	if !slices.ContainsFunc(s.providerTags, func(providerTag string) bool {
+		outboundTag, found := strings.CutPrefix(s.defaultTag, providerTag+"/")
+		return found && outboundTag != ""
+	}) {
+		return E.New("default outbound not found: ", s.defaultTag, " (provider outbounds must be referenced as <provider tag>/<outbound tag>)")
+	}
+	if s.exclude != nil && s.exclude.MatchString(s.defaultTag) {
+		return E.New("default outbound is excluded by exclude: ", s.defaultTag)
+	}
+	if s.include != nil && !s.include.MatchString(s.defaultTag) {
+		return E.New("default outbound is not matched by include: ", s.defaultTag)
+	}
+	return nil
+}
+
+// outboundSelect picks the explicit selection first, then the default, then the
+// first member. While providers are still loading the bootstrap selection is
+// ignored, so the result matches the final member list; afterwards the current
+// selection is kept over the default so that provider updates do not switch it.
+func (s *Selector) outboundSelect(outbounds map[string]adapter.Outbound, tags []string) adapter.Outbound {
+	candidates := []string{s.preferredTag}
+	if !s.initialSelection {
+		if previous := s.selected.Load(); previous != nil {
+			candidates = append(candidates, previous.Tag())
 		}
 	}
-
-	if s.defaultTag != "" {
-		detour, loaded := outbounds[s.defaultTag]
-		if !loaded {
-			return nil, E.New("default outbound not found: ", s.defaultTag)
+	candidates = append(candidates, s.defaultTag)
+	for _, tag := range candidates {
+		if tag == "" {
+			continue
 		}
-		return detour, nil
+		if detour, loaded := outbounds[tag]; loaded {
+			return detour
+		}
 	}
-
-	return outbounds[tags[0]], nil
+	return outbounds[tags[0]]
 }

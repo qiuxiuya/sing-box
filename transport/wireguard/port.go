@@ -23,9 +23,9 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 	if err := e.startDevice(); err != nil {
 		return err
 	}
-	e.deviceAccess.Lock()
+	e.stateAccess.Lock()
 	wgDevice := e.device
-	e.deviceAccess.Unlock()
+	e.stateAccess.Unlock()
 	if wgDevice == nil {
 		return E.New("WireGuard device is not ready")
 	}

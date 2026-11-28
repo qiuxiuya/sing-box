@@ -25,7 +25,6 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/winpowrprof"
-	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 
@@ -35,15 +34,14 @@ import (
 var _ adapter.NetworkManager = (*NetworkManager)(nil)
 
 type NetworkManager struct {
-	ctx                    context.Context
-	logger                 logger.ContextLogger
-	router                 adapter.Router
-	interfaceFinder        *control.DefaultInterfaceFinder
-	networkInterfaces      common.TypedValue[[]adapter.NetworkInterface]
-	autoDetectInterface    bool
-	defaultOptions         adapter.NetworkOptions
-	autoRedirectOutputMark uint32
-	//nolint:unused // accessed by the with_ebpf Linux and Android implementation
+	ctx                     context.Context
+	logger                  logger.ContextLogger
+	router                  adapter.Router
+	interfaceFinder         *control.DefaultInterfaceFinder
+	networkInterfaces       common.TypedValue[[]adapter.NetworkInterface]
+	autoDetectInterface     bool
+	defaultOptions          adapter.NetworkOptions
+	autoRedirectOutputMark  uint32
 	ebpfSelfBypass          ebpfSelfBypassState
 	networkMonitor          tun.NetworkUpdateMonitor
 	interfaceMonitor        tun.DefaultInterfaceMonitor
@@ -56,15 +54,17 @@ type NetworkManager struct {
 	inbound                 adapter.InboundManager
 	outbound                adapter.OutboundManager
 	needWIFIState           bool
+	wifiMonitorAccess       sync.Mutex
+	wifiMonitorStarted      bool
+	wifiMonitorClosed       bool
 	wifiMonitor             settings.WIFIMonitor
+	newWIFIMonitor          func(logger.ContextLogger, func(adapter.WIFIState)) (settings.WIFIMonitor, error)
 	wifiState               adapter.WIFIState
 	networkEnvironment      uint64
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
 	startedCtx              context.Context
-	startedCancel           context.CancelFunc
-	interfaceUpdateElement  *list.Element[tun.DefaultInterfaceUpdateCallback]
 	interfaceUpdateAccess   sync.Mutex
 	interfaceUpdateCancel   context.CancelFunc
 	networkResetPending     bool
@@ -148,11 +148,19 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 	return nm, nil
 }
 
-func (r *NetworkManager) Start(stage adapter.StartStage) error {
+func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
 	case adapter.StartStateInitialize:
 		r.router = service.FromContext[adapter.Router](r.ctx)
+		scope.Add(func() error {
+			r.environmentUpdateAccess.Lock()
+			if r.environmentUpdateTimer != nil {
+				r.environmentUpdateTimer.Stop()
+			}
+			r.environmentUpdateAccess.Unlock()
+			return nil
+		})
 		if r.networkMonitor != nil {
 			monitor.Start("initialize network monitor")
 			err := r.networkMonitor.Start()
@@ -160,6 +168,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			if err != nil {
 				return err
 			}
+			scope.Add(r.networkMonitor.Close)
 		}
 		if r.interfaceMonitor != nil {
 			monitor.Start("initialize interface monitor")
@@ -168,7 +177,12 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			if err != nil {
 				return err
 			}
-			r.interfaceUpdateElement = r.interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)
+			scope.Add(r.interfaceMonitor.Close)
+			interfaceUpdateElement := r.interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)
+			scope.Add(func() error {
+				r.interfaceMonitor.UnregisterCallback(interfaceUpdateElement)
+				return nil
+			})
 		}
 	case adapter.StartStateStart:
 		if C.IsAndroid && r.platformInterface == nil {
@@ -188,25 +202,35 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 				r.logger.Warn("initialize package manager: ", err)
 			} else {
 				r.packageManager = packageManager
+				scope.Add(packageManager.Close)
 			}
 		}
 	case adapter.StartStatePostStart:
-		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
-			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
-			if err != nil {
-				if err != os.ErrInvalid {
-					r.logger.Warn(E.Cause(err, "create WIFI monitor"))
-				}
-			} else {
-				r.wifiMonitor = wifiMonitor
-				err = r.wifiMonitor.Start()
-				if err != nil {
-					r.logger.Warn(E.Cause(err, "start WIFI monitor"))
-				}
+		scope.Add(func() error {
+			r.wifiMonitorAccess.Lock()
+			r.wifiMonitorClosed = true
+			wifiMonitor := r.wifiMonitor
+			r.wifiMonitor = nil
+			r.wifiMonitorAccess.Unlock()
+			if wifiMonitor != nil {
+				return wifiMonitor.Close()
 			}
+			return nil
+		})
+		r.wifiMonitorAccess.Lock()
+		r.wifiMonitorStarted = true
+		shouldStartWIFI := r.needWIFIState
+		r.wifiMonitorAccess.Unlock()
+		if shouldStartWIFI {
+			r.ensureWIFIMonitor()
 		}
+		scope.Add(func() error {
+			r.resetRunAccess.Lock()
+			defer r.resetRunAccess.Unlock()
+			return nil
+		})
 		r.interfaceUpdateAccess.Lock()
-		r.startedCtx, r.startedCancel = context.WithCancel(r.ctx)
+		r.startedCtx = scope.Context()
 		if r.interfaceMonitor != nil {
 			r.dispatchInterfaceUpdateLocked()
 		}
@@ -226,12 +250,40 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			if err != nil {
 				return E.Cause(err, "start power listener")
 			}
+			scope.Add(r.powerListener.Close)
 		}
 	}
 	return nil
 }
 
+func (r *NetworkManager) ensureWIFIMonitor() {
+	if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
+		return
+	}
+	r.wifiMonitorAccess.Lock()
+	defer r.wifiMonitorAccess.Unlock()
+	if !r.wifiMonitorStarted || r.wifiMonitorClosed || r.wifiMonitor != nil {
+		return
+	}
+	createMonitor := r.newWIFIMonitor
+	if createMonitor == nil {
+		createMonitor = settings.NewWIFIMonitor
+	}
+	wifiMonitor, err := createMonitor(r.logger, r.onWIFIStateChanged)
+	if err != nil {
+		if err != os.ErrInvalid {
+			r.logger.Warn(E.Cause(err, "create WIFI monitor"))
+		}
+		return
+	}
+	r.wifiMonitor = wifiMonitor
+	if err = wifiMonitor.Start(); err != nil {
+		r.logger.Warn(E.Cause(err, "start WIFI monitor"))
+	}
+}
+
 func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
+	r.wifiMonitorAccess.Lock()
 	for _, ruleSet := range ruleSets {
 		metadata := ruleSet.Metadata()
 		if metadata.ContainsWIFIRule {
@@ -239,63 +291,27 @@ func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
 			break
 		}
 	}
+	r.wifiMonitorAccess.Unlock()
 }
 
-func (r *NetworkManager) Close() error {
-	monitor := taskmonitor.New(r.logger, C.StopTimeout)
-	var err error
-	if r.interfaceUpdateElement != nil {
-		r.interfaceMonitor.UnregisterCallback(r.interfaceUpdateElement)
-		r.interfaceUpdateElement = nil
+func (r *NetworkManager) UpdateRuleSets(ruleSets []adapter.RuleSet) {
+	hasWIFIRule := false
+	for _, ruleSet := range ruleSets {
+		if ruleSet.Metadata().ContainsWIFIRule {
+			hasWIFIRule = true
+			break
+		}
 	}
-	if r.powerListener != nil {
-		monitor.Start("close power listener")
-		err = E.Append(err, r.powerListener.Close(), func(err error) error {
-			return E.Cause(err, "close power listener")
-		})
-		monitor.Finish()
+	if !hasWIFIRule {
+		return
 	}
-	if r.startedCancel != nil {
-		r.startedCancel()
-		monitor.Start("wait network reset")
-		r.resetRunAccess.Lock()
-		monitor.Finish()
-		defer r.resetRunAccess.Unlock()
+	r.wifiMonitorAccess.Lock()
+	r.needWIFIState = true
+	shouldStart := r.wifiMonitorStarted && !r.wifiMonitorClosed && r.wifiMonitor == nil
+	r.wifiMonitorAccess.Unlock()
+	if shouldStart {
+		r.ensureWIFIMonitor()
 	}
-	if r.packageManager != nil {
-		monitor.Start("close package manager")
-		err = E.Append(err, r.packageManager.Close(), func(err error) error {
-			return E.Cause(err, "close package manager")
-		})
-		monitor.Finish()
-	}
-	if r.interfaceMonitor != nil {
-		monitor.Start("close interface monitor")
-		err = E.Append(err, r.interfaceMonitor.Close(), func(err error) error {
-			return E.Cause(err, "close interface monitor")
-		})
-		monitor.Finish()
-	}
-	if r.networkMonitor != nil {
-		monitor.Start("close network monitor")
-		err = E.Append(err, r.networkMonitor.Close(), func(err error) error {
-			return E.Cause(err, "close network monitor")
-		})
-		monitor.Finish()
-	}
-	r.environmentUpdateAccess.Lock()
-	if r.environmentUpdateTimer != nil {
-		r.environmentUpdateTimer.Stop()
-	}
-	r.environmentUpdateAccess.Unlock()
-	if r.wifiMonitor != nil {
-		monitor.Start("close WIFI monitor")
-		err = E.Append(err, r.wifiMonitor.Close(), func(err error) error {
-			return E.Cause(err, "close WIFI monitor")
-		})
-		monitor.Finish()
-	}
-	return err
 }
 
 func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
@@ -454,6 +470,8 @@ func (r *NetworkManager) PackageManager() tun.PackageManager {
 }
 
 func (r *NetworkManager) NeedWIFIState() bool {
+	r.wifiMonitorAccess.Lock()
+	defer r.wifiMonitorAccess.Unlock()
 	return r.needWIFIState
 }
 
@@ -481,12 +499,25 @@ func (r *NetworkManager) onWIFIStateChanged(state adapter.WIFIState) {
 }
 
 func (r *NetworkManager) UpdateWIFIState(ctx context.Context) {
+	r.wifiMonitorAccess.Lock()
+	if r.wifiMonitorClosed {
+		r.wifiMonitorAccess.Unlock()
+		return
+	}
+	wifiMonitor := r.wifiMonitor
+	r.wifiMonitorAccess.Unlock()
 	var state adapter.WIFIState
-	if r.wifiMonitor != nil {
-		state = r.wifiMonitor.ReadWIFIState(ctx)
+	if wifiMonitor != nil {
+		state = wifiMonitor.ReadWIFIState(ctx)
 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
 		state = r.platformInterface.ReadWIFIState(ctx)
 	} else {
+		return
+	}
+	r.wifiMonitorAccess.Lock()
+	closed := r.wifiMonitorClosed
+	r.wifiMonitorAccess.Unlock()
+	if closed {
 		return
 	}
 	r.onWIFIStateChanged(state)
@@ -519,6 +550,21 @@ func (r *NetworkManager) ResetNetwork(ctx context.Context) {
 	}
 
 	r.router.ResetNetwork()
+}
+
+func (r *NetworkManager) FlushSystemDNSCache() {
+	r.interfaceUpdateAccess.Lock()
+	started := r.startedCtx != nil
+	r.interfaceUpdateAccess.Unlock()
+	if !started {
+		return
+	}
+	for _, inbound := range r.inbound.Inbounds() {
+		flusher, isFlusher := inbound.(adapter.SystemDNSCacheFlusher)
+		if isFlusher {
+			flusher.FlushSystemDNSCache()
+		}
+	}
 }
 
 func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, _ int) {

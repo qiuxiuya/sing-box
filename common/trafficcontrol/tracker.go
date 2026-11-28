@@ -3,12 +3,11 @@ package trafficcontrol
 import (
 	"context"
 	"net"
-	"sync"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
@@ -18,17 +17,16 @@ import (
 )
 
 type TrackerMetadata struct {
-	ID              uuid.UUID
-	Metadata        adapter.InboundContext
-	CreatedAt       time.Time
-	ClosedAt        time.Time
-	Upload          *atomic.Int64
-	Download        *atomic.Int64
-	Chain           []string
-	Rule            adapter.Rule
-	Outbound        string
-	OutboundType    string
-	outboundManager adapter.OutboundManager
+	ID           uuid.UUID
+	Metadata     adapter.InboundContext
+	CreatedAt    time.Time
+	ClosedAt     time.Time
+	Upload       *atomic.Int64
+	Download     *atomic.Int64
+	Chain        []string
+	Rule         adapter.Rule
+	Outbound     string
+	OutboundType string
 }
 
 type Tracker interface {
@@ -45,98 +43,44 @@ func (t TrackerMetadata) ConnectionDomain() string {
 	return t.Metadata.Domain
 }
 
-func (t TrackerMetadata) Chains() []string {
-	chains := t.Chain
-	if t.OutboundType == C.TypeLoadBalance {
-		realOutboundChain := t.Metadata.GetRealOutboundChain()
-		if len(realOutboundChain) > 0 && t.outboundManager != nil {
-			var subChain []string
-			for _, realOutbound := range realOutboundChain {
-				next := realOutbound
-				for {
-					detour, loaded := t.outboundManager.Outbound(next)
-					if !loaded {
-						break
-					}
-					subChain = append(subChain, next)
-					outboundGroup, isGroup := detour.(adapter.OutboundGroup)
-					if !isGroup {
-						break
-					}
-					next = outboundGroup.Now()
-					if next == "" {
-						break
-					}
-				}
-			}
-			chains = make([]string, len(subChain)+len(t.Chain))
-			copy(chains, common.Reverse(subChain))
-			copy(chains[len(subChain):], t.Chain)
-		}
-	}
-	return chains
-}
-
-// Stream trackers are published after dialing, when the actual group selection
-// is known. The counters also initialize tracking for handlers without a handshake.
 func (m *Manager) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
-	tracker := &connTracker{trackerState: trackerState{manager: m, metadata: m.newTrackerMetadata(metadata, matchedRule, matchOutbound, new(atomic.Int64), new(atomic.Int64))}}
-	tracker.self = tracker
-	tracker.ExtendedConn = bufio.NewCounterConn(conn, []N.CountFunc{tracker.countUpload}, []N.CountFunc{tracker.countDownload})
-	m.pendingConnections.Store(tracker.metadata.ID, tracker)
+	upload := new(atomic.Int64)
+	download := new(atomic.Int64)
+	trackerMetadata := m.newTrackerMetadata(metadata, matchedRule, matchOutbound, upload, download)
+	trafficCounters := m.trafficCounters(trackerMetadata)
+	uploadCounters := []*atomic.Int64{upload}
+	downloadCounters := []*atomic.Int64{download}
+	if trafficCounters != nil {
+		uploadCounters = append(uploadCounters, &trafficCounters.UploadBytes)
+		downloadCounters = append(downloadCounters, &trafficCounters.DownloadBytes)
+	}
+	tracker := &connTracker{
+		ExtendedConn: bufio.NewInt64CounterConn(conn, uploadCounters, downloadCounters),
+		metadata:     trackerMetadata,
+		manager:      m,
+	}
+	m.join(tracker)
 	return tracker
 }
 
 func (m *Manager) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
-	tracker := &packetConnTracker{trackerState: trackerState{manager: m, metadata: m.newTrackerMetadata(metadata, matchedRule, matchOutbound, new(atomic.Int64), new(atomic.Int64))}}
-	tracker.self = tracker
-	tracker.PacketConn = bufio.NewCounterPacketConn(conn, []N.CountFunc{tracker.countUpload}, []N.CountFunc{tracker.countDownload})
-	m.pendingConnections.Store(tracker.metadata.ID, tracker)
+	upload := new(atomic.Int64)
+	download := new(atomic.Int64)
+	trackerMetadata := m.newTrackerMetadata(metadata, matchedRule, matchOutbound, upload, download)
+	trafficCounters := m.trafficCounters(trackerMetadata)
+	uploadCounters := []*atomic.Int64{upload}
+	downloadCounters := []*atomic.Int64{download}
+	if trafficCounters != nil {
+		uploadCounters = append(uploadCounters, &trafficCounters.UploadBytes)
+		downloadCounters = append(downloadCounters, &trafficCounters.DownloadBytes)
+	}
+	tracker := &packetConnTracker{
+		PacketConn: bufio.NewInt64CounterPacketConn(conn, uploadCounters, nil, downloadCounters, nil),
+		metadata:   trackerMetadata,
+		manager:    m,
+	}
+	m.join(tracker)
 	return tracker
-}
-
-type trackerState struct {
-	once     sync.Once
-	metadata TrackerMetadata
-	manager  *Manager
-	self     Tracker
-	counters *TrafficCounters
-}
-
-func (t *trackerState) start(remote any) {
-	t.once.Do(func() {
-		if selection, loaded := common.Cast[outboundSelection](remote); loaded {
-			t.metadata.Chain, t.metadata.Outbound, t.metadata.OutboundType = selection.trackedOutbound()
-			// The selection is immutable; do not reconstruct it from current group state.
-			t.metadata.outboundManager = nil
-		}
-		t.counters = t.manager.trafficCounters(t.metadata)
-		t.manager.join(t.self)
-		t.manager.pendingConnections.Delete(t.metadata.ID)
-	})
-}
-
-func (t *trackerState) countUpload(n int64) {
-	t.start(nil)
-	t.metadata.Upload.Add(n)
-	if t.counters != nil {
-		t.counters.UploadBytes.Add(n)
-	}
-}
-
-func (t *trackerState) countDownload(n int64) {
-	t.start(nil)
-	t.metadata.Download.Add(n)
-	if t.counters != nil {
-		t.counters.DownloadBytes.Add(n)
-	}
-}
-
-func (t *trackerState) Metadata() *TrackerMetadata { return &t.metadata }
-
-func (t *trackerState) close() {
-	t.start(nil)
-	t.manager.leave(t.self)
 }
 
 func (m *Manager) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
@@ -150,57 +94,34 @@ func (m *Manager) RoutedFlow(ctx context.Context, metadata adapter.InboundContex
 
 func (m *Manager) newTrackerMetadata(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, upload *atomic.Int64, download *atomic.Int64) TrackerMetadata {
 	id, _ := uuid.NewV4()
-	var (
-		chain        []string
-		next         string
-		outbound     string
-		outboundType string
-	)
-	if matchOutbound != nil {
-		next = matchOutbound.Tag()
-	} else {
-		next = m.outbound.Default().Tag()
-	}
-	for {
-		detour, loaded := m.outbound.Outbound(next)
-		if !loaded {
-			break
-		}
-		chain = append(chain, next)
-		outbound = detour.Tag()
-		outboundType = detour.Type()
-		outboundGroup, isGroup := detour.(adapter.OutboundGroup)
-		if !isGroup {
-			break
-		}
-		next = outboundGroup.Now()
-	}
+	chain := common.Map(metadata.OutboundChain, adapter.Outbound.Tag)
+	slices.Reverse(chain)
+	outbound := metadata.OutboundChain[len(metadata.OutboundChain)-1]
 	return TrackerMetadata{
-		ID:              id,
-		Metadata:        metadata,
-		CreatedAt:       time.Now(),
-		Upload:          upload,
-		Download:        download,
-		Chain:           common.Reverse(chain),
-		Rule:            matchedRule,
-		Outbound:        outbound,
-		OutboundType:    outboundType,
-		outboundManager: m.outbound,
+		ID:           id,
+		Metadata:     metadata,
+		CreatedAt:    time.Now(),
+		Upload:       upload,
+		Download:     download,
+		Chain:        chain,
+		Rule:         matchedRule,
+		Outbound:     outbound.Tag(),
+		OutboundType: outbound.Type(),
 	}
 }
 
 type connTracker struct {
 	N.ExtendedConn
-	trackerState
+	metadata TrackerMetadata
+	manager  *Manager
 }
 
-func (t *connTracker) ConnHandshakeSuccess(conn net.Conn) error {
-	t.start(conn)
-	return N.ReportConnHandshakeSuccess(t.ExtendedConn, conn)
+func (t *connTracker) Metadata() *TrackerMetadata {
+	return &t.metadata
 }
 
 func (t *connTracker) Close() error {
-	t.trackerState.close()
+	t.manager.leave(t)
 	return t.ExtendedConn.Close()
 }
 
@@ -270,16 +191,16 @@ func (t *flowTracker) Close() error {
 
 type packetConnTracker struct {
 	N.PacketConn
-	trackerState
+	metadata TrackerMetadata
+	manager  *Manager
 }
 
-func (t *packetConnTracker) PacketConnHandshakeSuccess(conn net.PacketConn) error {
-	t.start(conn)
-	return N.ReportPacketConnHandshakeSuccess(t.PacketConn, conn)
+func (t *packetConnTracker) Metadata() *TrackerMetadata {
+	return &t.metadata
 }
 
 func (t *packetConnTracker) Close() error {
-	t.trackerState.close()
+	t.manager.leave(t)
 	return t.PacketConn.Close()
 }
 
