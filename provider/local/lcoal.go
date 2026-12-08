@@ -2,19 +2,19 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"io"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/provider"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/provider/parser"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/service"
@@ -29,7 +29,10 @@ func RegisterProviderInline(registry *provider.Registry) {
 	provider.Register[option.ProviderInlineOptions](registry, C.ProviderTypeInline, NewProviderInline)
 }
 
-var _ adapter.Provider = (*ProviderLocal)(nil)
+var (
+	_ adapter.Provider          = (*ProviderLocal)(nil)
+	_ adapter.LocalFileProvider = (*ProviderLocal)(nil)
+)
 
 type ProviderLocal struct {
 	provider.Adapter
@@ -41,7 +44,8 @@ type ProviderLocal struct {
 	lastOutOpts []option.Outbound
 	lastEPOpts  []option.Endpoint
 	lastUpdated time.Time
-	watcher     *fswatch.Watcher
+	lastHash    [32]byte
+	hasLoaded   bool
 	closed      bool
 
 	overrideDialer *option.OverrideDialerOptions
@@ -65,6 +69,7 @@ func NewProviderInline(ctx context.Context, router adapter.Router, logFactory lo
 		provider.RewriteDetourForProviderEndpoints(options.Endpoints, options.Outbounds)
 	}
 	if err := provider.UpdateNodes(options.Outbounds, options.Endpoints); err != nil {
+		_ = provider.Close()
 		return nil, err
 	}
 	return provider, nil
@@ -90,21 +95,36 @@ func NewProviderLocal(ctx context.Context, router adapter.Router, logFactory log
 		overrideAnyTLS: options.OverrideAnyTLS,
 	}
 	filePath := filemanager.BasePath(ctx, options.Path)
-	provider.path, _ = filepath.Abs(filePath)
-	watcher, err := fswatch.NewWatcher(fswatch.Options{
-		Path: []string{filePath},
-		Callback: func(path string) {
-			uErr := provider.reloadFile(path)
-			if uErr != nil {
-				logger.Error(E.Cause(uErr, "reload provider ", tag))
-			}
-		},
-	})
-	if err != nil {
-		return nil, err
+	if absPath, err := filepath.Abs(filePath); err == nil {
+		provider.path = absPath
+	} else {
+		provider.path = filepath.Clean(filePath)
 	}
-	provider.watcher = watcher
 	return provider, nil
+}
+
+func (s *ProviderLocal) WatchPath() string {
+	return s.path
+}
+
+func (s *ProviderLocal) ReloadFile() {
+	if s.path == "" {
+		return
+	}
+	err := s.reloadFile(s.path, false)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.logger.Error(E.Cause(err, "reload provider ", s.Tag()))
+	}
+}
+
+func (s *ProviderLocal) ReloadFileIfChanged() {
+	if s.path == "" {
+		return
+	}
+	err := s.reloadFile(s.path, true)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.logger.Error(E.Cause(err, "reload provider ", s.Tag()))
+	}
 }
 
 func (s *ProviderLocal) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -112,15 +132,9 @@ func (s *ProviderLocal) StartContext(ctx context.Context, startContext *adapter.
 		return err
 	}
 	if s.path != "" {
-		err := s.reloadFile(s.path)
+		err := s.reloadFile(s.path, false)
 		if err != nil {
 			return err
-		}
-		if s.watcher != nil {
-			err := s.watcher.Start()
-			if err != nil {
-				s.logger.Error(E.Cause(err, "watch provider file"))
-			}
 		}
 	}
 	s.UpdateGroups()
@@ -133,7 +147,7 @@ func (s *ProviderLocal) UpdatedAt() time.Time {
 	return s.lastUpdated
 }
 
-func (s *ProviderLocal) reloadFile(path string) error {
+func (s *ProviderLocal) reloadFile(path string, onlyIfChanged bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -156,6 +170,11 @@ func (s *ProviderLocal) reloadFile(path string) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	contentHash := sha256.Sum256(content)
+	if onlyIfChanged && s.hasLoaded && contentHash == s.lastHash {
+		s.lastUpdated = fileInfo.ModTime()
+		return nil
+	}
 	s.lastUpdated = fileInfo.ModTime()
 	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, string(content), s.overrideDialer, s.overrideTLS, s.overrideAnyTLS, s.Tag())
 	if err != nil {
@@ -168,13 +187,14 @@ func (s *ProviderLocal) reloadFile(path string) error {
 	}
 	s.lastOutOpts = outboundOpts
 	s.lastEPOpts = endpointOpts
+	s.lastHash = contentHash
+	s.hasLoaded = true
 	return nil
 }
 
 func (s *ProviderLocal) Close() error {
-	err := common.Close(common.PtrOrNil(s.watcher))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
-	return E.Errors(err, s.Adapter.Close())
+	return s.Adapter.Close()
 }

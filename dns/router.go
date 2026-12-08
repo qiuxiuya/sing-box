@@ -44,6 +44,7 @@ type Router struct {
 	outbound               adapter.OutboundManager
 	powerManager           *powerreport.Manager
 	client                 adapter.DNSClient
+	clientStartOnce        sync.Once
 	rawRules               []option.DNSRule
 	rules                  []adapter.DNSRule
 	defaultDomainStrategy  C.DomainStrategy
@@ -149,6 +150,10 @@ func (r *Router) Initialize(rules []option.DNSRule) error {
 func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
+	case adapter.StartStateInitialize:
+		monitor.Start("initialize DNS client")
+		r.clientStartOnce.Do(r.client.Start)
+		monitor.Finish()
 	case adapter.StartStateStart:
 		scope.Add(func() error {
 			r.rulesAccess.Lock()
@@ -161,7 +166,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return nil
 		})
 		monitor.Start("initialize DNS client")
-		r.client.Start()
+		r.clientStartOnce.Do(r.client.Start)
 		monitor.Finish()
 
 		monitor.Start("initialize DNS rules")
@@ -1338,6 +1343,9 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
+		if err != nil && exchangeResult.rejectAction == nil {
+			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+		}
 	} else {
 		response, transport, err = r.exchangeLegacy(ctx, exchangeCtx, message, options)
 	}
@@ -1364,6 +1372,9 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
+			if result.err != nil && result.rejectAction == nil {
+				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+			}
 			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {

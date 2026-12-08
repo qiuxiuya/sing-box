@@ -21,18 +21,31 @@ import (
 	"github.com/database64128/tfo-go/v2"
 )
 
+// EBPFSelfBypassRegistry is the library's value-only socket lifecycle contract.
+// Application dial attempts and lazy TFO ownership remain in this package.
+type EBPFSelfBypassRegistry = commonEBPF.SocketRegistry
+
+type ebpfSelfBypassRegistryProvider interface {
+	EBPFSelfBypassRegistry() EBPFSelfBypassRegistry
+}
+
+func EBPFSelfBypassRegistryFrom(networkManager adapter.NetworkManager) EBPFSelfBypassRegistry {
+	provider, loaded := networkManager.(ebpfSelfBypassRegistryProvider)
+	if !loaded {
+		return nil
+	}
+	return provider.EBPFSelfBypassRegistry()
+}
+
 // bindEBPFSelfBypassConnLifecycle pairs userspace socket registration with the
 // returned connection's Close method. Kernel sock_release cleanup remains the
 // fast path when available; this closes the gap on kernels where only the
 // userspace registration fallback can be used.
 func bindEBPFSelfBypassConnLifecycle(networkManager adapter.NetworkManager, conn net.Conn) net.Conn {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded || provider.EBPFSelfBypass() == nil {
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
+	if tracker == nil {
 		return conn
 	}
-	tracker := provider.EBPFSelfBypass()
 	if !tracker.NeedsUserspaceUnregister() {
 		return conn
 	}
@@ -41,43 +54,24 @@ func bindEBPFSelfBypassConnLifecycle(networkManager adapter.NetworkManager, conn
 			rawConn, err := tcpConn.SyscallConn()
 			if err == nil {
 				if cookie, cookieErr := tracker.SocketCookie(rawConn); cookieErr == nil {
-					_ = tracker.UnregisterSocket(commonEBPF.SocketRegistration{Cookie: cookie})
+					_ = tracker.UnregisterCookie(cookie)
 				}
 			}
 		})
 		return conn
 	}
-	syscallConn, loaded := conn.(syscall.Conn)
-	if !loaded {
-		return conn
-	}
-	rawConn, err := syscallConn.SyscallConn()
-	if err != nil {
-		return conn
-	}
-	return &selfBypassConn{Conn: conn, cleanup: EBPFSelfBypassCleanup(networkManager, rawConn), rawConn: rawConn}
+	return commonEBPF.BindSocketConn(tracker, conn)
 }
 
 func bindEBPFSelfBypassPacketConnLifecycle(networkManager adapter.NetworkManager, conn net.PacketConn) net.PacketConn {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded || provider.EBPFSelfBypass() == nil {
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
+	if tracker == nil {
 		return conn
 	}
-	tracker := provider.EBPFSelfBypass()
 	if !tracker.NeedsUserspaceUnregister() {
 		return conn
 	}
-	syscallConn, loaded := conn.(syscall.Conn)
-	if !loaded {
-		return conn
-	}
-	rawConn, err := syscallConn.SyscallConn()
-	if err != nil {
-		return conn
-	}
-	return &selfBypassPacketConn{PacketConn: conn, cleanup: EBPFSelfBypassCleanup(networkManager, rawConn), rawConn: rawConn}
+	return commonEBPF.BindSocketPacketConn(tracker, conn)
 }
 
 // RegisterEBPFSelfBypassPacketConn records a successfully created packet
@@ -85,114 +79,35 @@ func bindEBPFSelfBypassPacketConnLifecycle(networkManager adapter.NetworkManager
 // net.ListenConfig control callback runs before bind and cannot unregister a
 // cookie when the bind fails.
 func RegisterEBPFSelfBypassPacketConn(networkManager adapter.NetworkManager, conn net.PacketConn) error {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded || provider.EBPFSelfBypass() == nil {
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
+	if tracker == nil {
 		return nil
 	}
-	syscallConn, loaded := conn.(syscall.Conn)
-	if !loaded {
-		return nil
-	}
-	rawConn, err := syscallConn.SyscallConn()
-	if err != nil {
-		return err
-	}
-	_, err = provider.EBPFSelfBypass().RegisterSocket(rawConn)
+	_, err := commonEBPF.RegisterPacketConn(tracker, conn)
 	return err
 }
-
-type selfBypassConn struct {
-	net.Conn
-	cleanup   func()
-	rawConn   syscall.RawConn
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func (c *selfBypassConn) Close() error {
-	c.closeOnce.Do(func() {
-		if c.cleanup != nil {
-			c.cleanup()
-		}
-		c.closeErr = c.Conn.Close()
-	})
-	return c.closeErr
-}
-
-func (c *selfBypassConn) SyscallConn() (syscall.RawConn, error) { return c.rawConn, nil }
-
-// Only I/O may unwrap this adapter. The original owner must still close the
-// wrapper to unregister the cookie before the socket FD is released.
-func (c *selfBypassConn) Upstream() any           { return c.Conn }
-func (c *selfBypassConn) ReaderReplaceable() bool { return true }
-func (c *selfBypassConn) WriterReplaceable() bool { return true }
-
-type selfBypassPacketConn struct {
-	net.PacketConn
-	cleanup   func()
-	rawConn   syscall.RawConn
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func (c *selfBypassPacketConn) Close() error {
-	c.closeOnce.Do(func() {
-		if c.cleanup != nil {
-			c.cleanup()
-		}
-		c.closeErr = c.PacketConn.Close()
-	})
-	return c.closeErr
-}
-
-func (c *selfBypassPacketConn) SyscallConn() (syscall.RawConn, error) { return c.rawConn, nil }
-
-func (c *selfBypassPacketConn) Upstream() any           { return c.PacketConn }
-func (c *selfBypassPacketConn) ReaderReplaceable() bool { return true }
-func (c *selfBypassPacketConn) WriterReplaceable() bool { return true }
 
 // EBPFSelfBypassCleanup returns an idempotent cleanup callback for a socket
 // registered by AppendEBPFSelfBypass. External socket owners should invoke it
 // immediately before closing the socket when the runtime has no kernel release
 // hook, such as Tailscale's custom packet listener path.
 func EBPFSelfBypassCleanup(networkManager adapter.NetworkManager, rawConn syscall.RawConn) func() {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded {
-		return nil
-	}
-	tracker := provider.EBPFSelfBypass()
-	if tracker == nil || !tracker.NeedsUserspaceUnregister() {
-		return nil
-	}
-	// Read the cookie before returning the callback. The socket may be closed
-	// through another reference before the owner invokes this callback.
-	cookie, err := tracker.SocketCookie(rawConn)
-	if err != nil {
-		return nil
-	}
-	var once sync.Once
-	return func() {
-		once.Do(func() { _ = tracker.UnregisterSocket(commonEBPF.SocketRegistration{Cookie: cookie}) })
-	}
+	return commonEBPF.SocketCleanup(EBPFSelfBypassRegistryFrom(networkManager), rawConn)
 }
 
 type selfBypassDialAttemptKey struct{}
 
 type selfBypassDialAttempt struct {
-	tracker *commonEBPF.SelfBypass
+	tracker EBPFSelfBypassRegistry
 	access  sync.Mutex
-	pending map[uint64]commonEBPF.SocketRegistration
+	pending map[uint64]struct{}
 	done    bool
 }
 
 var errSelfBypassDialDone = E.New("eBPF self-bypass dial attempt already finished")
 
-func newSelfBypassDialAttempt(tracker *commonEBPF.SelfBypass) *selfBypassDialAttempt {
-	return &selfBypassDialAttempt{tracker: tracker, pending: make(map[uint64]commonEBPF.SocketRegistration)}
+func newSelfBypassDialAttempt(tracker EBPFSelfBypassRegistry) *selfBypassDialAttempt {
+	return &selfBypassDialAttempt{tracker: tracker, pending: make(map[uint64]struct{})}
 }
 
 func (a *selfBypassDialAttempt) register(rawConn syscall.RawConn) error {
@@ -203,13 +118,14 @@ func (a *selfBypassDialAttempt) register(rawConn syscall.RawConn) error {
 	if !registration.Active() {
 		return nil
 	}
+	cookie := registration.Cookie
 	a.access.Lock()
 	if a.done {
 		a.access.Unlock()
-		_ = a.tracker.UnregisterSocket(registration)
+		_ = a.tracker.UnregisterCookie(cookie)
 		return errSelfBypassDialDone
 	}
-	a.pending[registration.Cookie] = registration
+	a.pending[cookie] = struct{}{}
 	a.access.Unlock()
 	return nil
 }
@@ -241,14 +157,14 @@ func (a *selfBypassDialAttempt) commit(conn net.Conn) bool {
 func (a *selfBypassDialAttempt) cleanup() {
 	a.access.Lock()
 	a.done = true
-	pending := make([]commonEBPF.SocketRegistration, 0, len(a.pending))
-	for _, registration := range a.pending {
-		pending = append(pending, registration)
+	pending := make([]uint64, 0, len(a.pending))
+	for cookie := range a.pending {
+		pending = append(pending, cookie)
 	}
 	clear(a.pending)
 	a.access.Unlock()
-	for _, registration := range pending {
-		_ = a.tracker.UnregisterSocket(registration)
+	for _, cookie := range pending {
+		_ = a.tracker.UnregisterCookie(cookie)
 	}
 }
 
@@ -261,13 +177,10 @@ func selfBypassDialAttemptFromContext(ctx context.Context) *selfBypassDialAttemp
 }
 
 func appendEBPFSelfBypassDialer(networkManager adapter.NetworkManager, dialer *net.Dialer) {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded || provider.EBPFSelfBypass() == nil {
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
+	if tracker == nil {
 		return
 	}
-	tracker := provider.EBPFSelfBypass()
 	baseControl := dialer.Control
 	baseControlContext := dialer.ControlContext
 	dialer.ControlContext = func(ctx context.Context, network, address string, rawConn syscall.RawConn) error {
@@ -291,17 +204,11 @@ func appendEBPFSelfBypassDialer(networkManager adapter.NetworkManager, dialer *n
 	}
 }
 
-func (d *DefaultDialer) selfBypassTracker() *commonEBPF.SelfBypass {
+func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
 	if d.networkManager == nil {
 		return nil
 	}
-	provider, loaded := d.networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded {
-		return nil
-	}
-	tracker := provider.EBPFSelfBypass()
+	tracker := EBPFSelfBypassRegistryFrom(d.networkManager)
 	if tracker == nil {
 		return nil
 	}
@@ -430,13 +337,10 @@ func PrepareEBPFSelfBypass(networkManager adapter.NetworkManager, inbounds []opt
 // socket control chain. It is also used by integrations that create sockets
 // outside DefaultDialer, such as endpoint-specific network stacks.
 func AppendEBPFSelfBypass(networkManager adapter.NetworkManager, controlFunc control.Func) control.Func {
-	provider, loaded := networkManager.(interface {
-		EBPFSelfBypass() *commonEBPF.SelfBypass
-	})
-	if !loaded || provider.EBPFSelfBypass() == nil {
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
+	if tracker == nil {
 		return controlFunc
 	}
-	tracker := provider.EBPFSelfBypass()
 	selfBypassFunc := func(_ string, _ string, rawConn syscall.RawConn) error {
 		if !tracker.NeedsUserspaceRegistration() {
 			return nil

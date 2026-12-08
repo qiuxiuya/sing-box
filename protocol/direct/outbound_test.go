@@ -39,7 +39,7 @@ func (d *recordingParallelDialer) DialContext(_ context.Context, _ string, _ M.S
 	return client, nil
 }
 
-func (d *recordingParallelDialer) DialParallelNetwork(_ context.Context, _ string, _ M.Socksaddr, destinationAddresses []netip.Addr, _ *C.NetworkStrategy, _ []C.InterfaceType, _ []C.InterfaceType, _ time.Duration) (net.Conn, error) {
+func (d *recordingParallelDialer) DialParallelNetwork(_ context.Context, _ string, _ M.Socksaddr, destinationAddresses []netip.Addr, _ *C.NetworkStrategy, _ time.Duration) (net.Conn, error) {
 	d.calls++
 	d.lastAddresses = append([]netip.Addr(nil), destinationAddresses...)
 	if d.conn != nil {
@@ -60,7 +60,7 @@ func (noopPacketConn) SetDeadline(time.Time) error               { return nil }
 func (noopPacketConn) SetReadDeadline(time.Time) error           { return nil }
 func (noopPacketConn) SetWriteDeadline(time.Time) error          { return nil }
 
-func (d *recordingParallelDialer) ListenSerialNetworkPacket(_ context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, _ *C.NetworkStrategy, _ []C.InterfaceType, _ []C.InterfaceType, _ time.Duration) (net.PacketConn, netip.Addr, error) {
+func (d *recordingParallelDialer) ListenSerialNetworkPacket(_ context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, _ *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
 	d.calls++
 	d.lastAddresses = append([]netip.Addr(nil), destinationAddresses...)
 	if len(destinationAddresses) > 0 {
@@ -135,7 +135,7 @@ func TestDirectDomainStrategyDialParallel(t *testing.T) {
 					err  error
 				)
 				if useNetwork {
-					conn, err = o.DialParallelNetwork(context.Background(), N.NetworkTCP, tc.dest, tc.input, nil, nil, nil, 0)
+					conn, err = o.DialParallelNetwork(context.Background(), N.NetworkTCP, tc.dest, tc.input, nil, 0)
 				} else {
 					conn, err = o.DialParallel(context.Background(), N.NetworkTCP, tc.dest, tc.input)
 				}
@@ -214,7 +214,7 @@ func TestDirectDomainStrategyAppliesToResolvedDomains(t *testing.T) {
 			case "DialParallel":
 				conn, err = o.DialParallel(ctx, N.NetworkTCP, dest, nil)
 			case "DialParallelNetwork":
-				conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, dest, nil, nil, nil, nil, 0)
+				conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, dest, nil, nil, 0)
 			}
 			require.Error(t, err)
 			require.Nil(t, conn)
@@ -245,7 +245,7 @@ func TestDirectDomainStrategyAppliesToResolvedDomains(t *testing.T) {
 			case "DialParallel":
 				conn, err = o.DialParallel(ctx, N.NetworkTCP, dualDest, nil)
 			case "DialParallelNetwork":
-				conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, dualDest, nil, nil, nil, nil, 0)
+				conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, dualDest, nil, nil, 0)
 			}
 			require.NoError(t, err)
 			require.NoError(t, conn.Close())
@@ -291,7 +291,7 @@ func TestDirectDomainStrategyListenSerialNetworkPacket(t *testing.T) {
 					dialer:               rec,
 					directDomainStrategy: tc.strategy,
 				}
-				conn, newDest, err := o.ListenSerialNetworkPacket(context.Background(), tc.dest, tc.input, nil, nil, nil, 0)
+				conn, newDest, err := o.ListenSerialNetworkPacket(context.Background(), tc.dest, tc.input, nil)
 				if tc.wantError {
 					require.Error(t, err)
 					require.Nil(t, conn)
@@ -325,7 +325,7 @@ func TestDirectDomainStrategyListenSerialNetworkPacket(t *testing.T) {
 			domainResolveOptions: queryOpts,
 			directDomainStrategy: C.DomainStrategyPreferIPv6,
 		}
-		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("dual.example:53"), nil, nil, nil, nil, 0)
+		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("dual.example:53"), nil, nil)
 		require.NoError(t, err)
 		require.NoError(t, conn.Close())
 		require.Equal(t, 1, rec.calls)
@@ -347,7 +347,7 @@ func TestDirectDomainStrategyListenSerialNetworkPacket(t *testing.T) {
 			dialer:               rec,
 			directDomainStrategy: C.DomainStrategyIPv4Only,
 		}
-		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("ipv6only.example:53"), nil, nil, nil, nil, 0)
+		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("ipv6only.example:53"), nil, nil)
 		require.Error(t, err)
 		require.Nil(t, conn)
 		require.False(t, newDest.IsValid())
@@ -368,7 +368,7 @@ func TestDirectDomainStrategyListenSerialNetworkPacket(t *testing.T) {
 			directDomainStrategy: C.DomainStrategyPreferIPv4,
 		}
 		o.myAddresses.Store([]netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")})
-		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("tun.example:53"), nil, nil, nil, nil, 0)
+		conn, newDest, err := o.ListenSerialNetworkPacket(ctx, M.ParseSocksaddr("tun.example:53"), nil, nil)
 		require.ErrorContains(t, err, "loopback connection to TUN range")
 		require.Nil(t, conn)
 		require.False(t, newDest.IsValid())

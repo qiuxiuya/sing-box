@@ -28,7 +28,10 @@ type testSelfBypassNetworkManager struct {
 	interfaceMonitor tun.DefaultInterfaceMonitor
 }
 
-func (m *testSelfBypassNetworkManager) EBPFSelfBypass() *commonEBPF.SelfBypass {
+func (m *testSelfBypassNetworkManager) EBPFSelfBypassRegistry() dialer.EBPFSelfBypassRegistry {
+	if m.tracker == nil {
+		return nil
+	}
 	return m.tracker
 }
 

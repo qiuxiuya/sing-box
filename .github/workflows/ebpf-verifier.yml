@@ -24,7 +24,7 @@ on:
       - 'include/ebpf*.go'
       - 'protocol/ebpf/**'
       - 'protocol/tailscale/endpoint.go'
-      - 'protocol/tailscale/endpoint_self_bypass_test.go'
+      - 'protocol/tailscale/endpoint_self_bypass*_test.go'
       - 'route/network*.go'
 
 concurrency:
@@ -87,6 +87,11 @@ jobs:
             go test -v -count=1 -race \
               -tags with_ebpf \
               ./protocol/ebpf 2>&1 | tee verifier.log
+          sudo env \
+            "PATH=$PATH" \
+            go test -v -count=1 -race \
+              -tags with_ebpf,with_gvisor \
+              ./protocol/tailscale 2>&1 | tee -a verifier.log
 
       - name: Upload verifier log
         if: always()

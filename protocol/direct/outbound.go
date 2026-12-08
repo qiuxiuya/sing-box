@@ -14,7 +14,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/ping"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
@@ -102,7 +102,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		icmpControl := defaultDialer.ICMPControl()
 		outbound.icmpPort = ping.NewPort(ctx, logger, func(destination netip.Addr) control.Func {
 			return icmpControl
-		}, C.ICMPTimeout, C.ICMPFlowMax)
+		}, 0)
 	}
 	return outbound, nil
 }
@@ -203,7 +203,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			if h.isMyLoopbackAddress(destinationAddresses...) {
 				return nil, E.New("loopback connection to TUN range")
 			}
-			conn, err = h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, nil, nil, nil, 0)
+			conn, err = h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, nil, 0)
 		} else {
 			conn, err = h.dialer.DialContext(ctx, network, destination)
 		}
@@ -313,7 +313,7 @@ func (h *Outbound) DialParallel(ctx context.Context, network string, destination
 	if h.isMyLoopbackAddress(destinationAddresses...) {
 		return nil, E.New("loopback connection to TUN range")
 	}
-	conn, err := h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, nil, nil, nil, 0)
+	conn, err := h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, nil, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +326,7 @@ func (h *Outbound) DialParallel(ctx context.Context, network string, destination
 	return conn, nil
 }
 
-func (h *Outbound) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *C.NetworkStrategy, networkType []C.InterfaceType, fallbackNetworkType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error) {
+func (h *Outbound) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *C.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error) {
 	if h.isMyLoopbackAddress(destinationAddresses...) || destination.IsIP() && h.isMyLoopbackAddress(destination.Addr) {
 		return nil, E.New("loopback connection to TUN range")
 	}
@@ -348,7 +348,7 @@ func (h *Outbound) DialParallelNetwork(ctx context.Context, network string, dest
 	if h.isMyLoopbackAddress(destinationAddresses...) {
 		return nil, E.New("loopback connection to TUN range")
 	}
-	conn, err := h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, networkStrategy, networkType, fallbackNetworkType, fallbackDelay)
+	conn, err := h.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, networkStrategy, fallbackDelay)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +433,7 @@ func sortAddressesByFamily(addresses []netip.Addr, preferIPv6 bool) []netip.Addr
 	return sorted
 }
 
-func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *C.NetworkStrategy, networkType []C.InterfaceType, fallbackNetworkType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, netip.Addr, error) {
+func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
 	if h.isMyLoopbackAddress(destinationAddresses...) || destination.IsIP() && h.isMyLoopbackAddress(destination.Addr) {
 		return nil, netip.Addr{}, E.New("loopback connection to TUN range")
 	}
@@ -451,11 +451,15 @@ func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.
 			return nil, netip.Addr{}, E.New("loopback connection to TUN range")
 		}
 	}
-	conn, newDestination, err := h.dialer.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, networkStrategy, networkType, fallbackNetworkType, fallbackDelay)
+	conn, newDestination, err := h.dialer.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, networkStrategy)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
 	return iponly.NewPacketConn(h.logger, conn), newDestination, nil
+}
+
+func (h *Outbound) IsEmpty() bool {
+	return h.isEmpty
 }
 
 func (h *Outbound) writeProxyProtocolHeader(conn net.Conn, source M.Socksaddr, destination M.Socksaddr) error {
@@ -482,8 +486,4 @@ func (h *Outbound) writeProxyProtocolHeader(conn net.Conn, source M.Socksaddr, d
 		return E.Cause(err, "write proxy protocol header")
 	}
 	return nil
-}
-
-func (h *Outbound) IsEmpty() bool {
-	return h.isEmpty
 }

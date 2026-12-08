@@ -107,10 +107,12 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 		include:         (*regexp.Regexp)(options.Include),
 		useAllProviders: options.UseAllProviders,
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		if _, loaded := tagSet[tag]; loaded {
 			return nil, E.New("duplicate tag: ", tag)
 		}
+		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
@@ -296,7 +298,7 @@ func (s *LoadBalance) DialContext(ctx context.Context, network string, destinati
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
+	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
 		s.OnConnectionFailure(ctx)
 	}
 	return nil, err
@@ -314,7 +316,7 @@ func (s *LoadBalance) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
+	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
 		s.OnConnectionFailure(ctx)
 	}
 	return nil, err

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	ECommon "github.com/CHIZI-0618/sing-ebpf"
+	ebpfRuntime "github.com/CHIZI-0618/sing-ebpf/runtime"
 )
 
 func (s *sharedRewrite) startFlowJanitor() {
@@ -39,14 +40,14 @@ func (s *sharedRewrite) stopFlowJanitor() {
 
 func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
-	tcTicker := time.NewTicker(dataPlaneMaintenanceSchedule.watchdog)
+	tcTicker := time.NewTicker(dataPlaneMaintenanceSchedule.Watchdog)
 	defer tcTicker.Stop()
 	// Independent jobs share scheduling semantics, never one another's state.
 	tcJob := newMaintenanceJob(dataPlaneMaintenanceSchedule)
 	flowJob := newMaintenanceJob(dataPlaneMaintenanceSchedule)
 	defer func() {
-		tcJob.stop()
-		flowJob.stop()
+		tcJob.Stop()
+		flowJob.Stop()
 	}()
 	tcMaintenancePending := false
 	var releaseTimer *time.Timer
@@ -90,7 +91,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 			flowWake = backend.TCPFlowWake()
 		}
 		var tcWake <-chan struct{}
-		if tcJob.continuation == nil {
+		if tcJob.Channel() == nil {
 			tcWake = s.inbound.tcAssignmentWake
 		}
 		sweepRequested := false
@@ -114,24 +115,24 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 			tcMaintenancePending = true
 			// Kernel-only allocations do not appear in KnownFlowUsage and may
 			// never produce a userspace wake. Keep a bounded orphan watchdog.
-			sweepRequested = flowJob.continuation == nil
-		case <-tcJob.continuation:
-			tcJob.continuation = nil
+			sweepRequested = flowJob.Channel() == nil
+		case <-tcJob.Channel():
+			tcJob.Acknowledge()
 			tcMaintenancePending = true
 		case <-releaseTimerChannel:
-		case <-flowJob.continuation:
-			flowJob.continuation = nil
+		case <-flowJob.Channel():
+			flowJob.Acknowledge()
 			sweepRequested = true
 		}
 		if tcMaintenancePending {
-			s.inbound.maintainTCAssignments(&tcJob)
+			s.inbound.maintainTCAssignments(tcJob)
 			tcMaintenancePending = false
 		}
 		if backend == nil {
 			continue
 		}
 		now := time.Now()
-		if sweepRequested && !flowJob.ready(now) {
+		if sweepRequested && !flowJob.Ready(now) {
 			sweepRequested = false
 		}
 		if !sweepRequested {
@@ -143,7 +144,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 			continue
 		}
 		dataPlane := s.dataPlaneInstance()
-		if dataPlane == nil || !dataPlane.IsEnabled() {
+		if dataPlane == nil || !dataPlane.State().Enabled {
 			pressure = false
 			knownPressure = false
 			belowExitRounds = 0
@@ -171,7 +172,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 		} else {
 			scanInProgress = !result.Complete
 			if !result.Complete {
-				flowJob.finish(time.Now(), false, pressure, nil)
+				flowJob.Finish(time.Now(), false, pressure, nil)
 				continue
 			}
 			entered, exited := false, false
@@ -197,7 +198,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 				}))
 			}
 		}
-		flowJob.finish(time.Now(), result.Complete, pressure, err)
+		flowJob.Finish(time.Now(), result.Complete, pressure, err)
 	}
 }
 
@@ -212,15 +213,18 @@ func updateSharedFlowWakeState(pressure, knownPressure, scanInProgress bool, usa
 
 func flowUsagePressure(active bool, usage ECommon.MapUsage) bool {
 	if active {
-		return mapUsageAbovePercent(usage, sharedFlowPressureExitPercent)
+		return ebpfRuntime.MapUsageAbovePercent(usage, sharedFlowPressureExitPercent)
 	}
-	return mapUsageAtLeastPercent(usage, sharedFlowPressureEnterPercent)
+	return ebpfRuntime.MapUsageAtLeastPercent(usage, sharedFlowPressureEnterPercent)
 }
 
 func updateSharedFlowPressure(active bool, belowExitRounds uint32, usage ECommon.MapUsage) (bool, uint32, bool, bool) {
-	return updateMapPressure(active, belowExitRounds, usage, mapPressureHysteresis{
-		enterPercent: sharedFlowPressureEnterPercent,
-		exitPercent:  sharedFlowPressureExitPercent,
-		exitRounds:   sharedFlowPressureExitRounds,
-	})
+	return updateMapPressure(
+		active,
+		belowExitRounds,
+		usage,
+		sharedFlowPressureEnterPercent,
+		sharedFlowPressureExitPercent,
+		sharedFlowPressureExitRounds,
+	)
 }

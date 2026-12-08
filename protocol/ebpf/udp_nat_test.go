@@ -138,6 +138,51 @@ func TestUDPNATSeparatesEqualSourcesByKernelIdentity(t *testing.T) {
 	}
 }
 
+func TestUDPNATBufferBatchPreservesDatagrams(t *testing.T) {
+	handler := &udpNATTestHandler{connections: make(chan udpNATTestConnection, 1)}
+	service := newUDPNATService(
+		handler,
+		func(key udpSessionKey, _ M.Socksaddr, _ M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+			return true, context.WithValue(context.Background(), udpNATContextKey{}, key), udpNATTestWriter{}, nil
+		},
+		time.Minute,
+	)
+	t.Cleanup(func() { _ = service.Close() })
+
+	source := M.ParseSocksaddr("192.0.2.10:53000")
+	destinations := []M.Socksaddr{
+		M.ParseSocksaddr("1.1.1.1:53"),
+		M.ParseSocksaddr("8.8.8.8:53"),
+		M.ParseSocksaddr("1.1.1.1:53"),
+	}
+	key := udpSessionKey{Source: source.AddrPort(), Scope: udpSessionScopeLocalTC, SocketCookie: 7}
+	service.NewPacketBufferBatch(key, []*buf.Buffer{
+		buf.As([]byte("first")).ToOwned(),
+		buf.As([]byte("second")).ToOwned(),
+		buf.As([]byte("third")).ToOwned(),
+	}, source, destinations, nil)
+
+	connection := receiveUDPNATTestConnection(t, handler.connections)
+	reader, loaded := any(connection.conn).(N.PacketBatchReadWaiter)
+	if !loaded {
+		t.Fatal("UDP NAT connection has no batch reader")
+	}
+	reader.InitializeReadWaiter(N.ReadWaitOptions{BatchSize: 8})
+	buffers, receivedDestinations, err := reader.WaitReadPackets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.ReleaseMulti(buffers)
+	if len(buffers) != 3 || len(receivedDestinations) != 3 {
+		t.Fatalf("batch sizes = %d/%d, want 3/3", len(buffers), len(receivedDestinations))
+	}
+	for index, expected := range []string{"first", "second", "third"} {
+		if payload := string(buffers[index].Bytes()); payload != expected || receivedDestinations[index] != destinations[index] {
+			t.Fatalf("datagram %d = %q to %v, want %q to %v", index, payload, receivedDestinations[index], expected, destinations[index])
+		}
+	}
+}
+
 func TestUDPNATOwnedPacketReleasedWhenPrepareRejects(t *testing.T) {
 	service := newUDPNATService(
 		&udpNATTestHandler{connections: make(chan udpNATTestConnection, 1)},
@@ -246,14 +291,16 @@ func TestUDPNATOwnedPacketReleasedWhenQueueIsFull(t *testing.T) {
 	source := M.ParseSocksaddr("192.0.2.10:53000")
 	destination := M.ParseSocksaddr("1.1.1.1:53")
 	key := udpSessionKey{Source: source.AddrPort(), Scope: udpSessionScopeLocalTC}
-	for range 64 {
-		buffer := buf.NewPacket()
+	for range 100 {
+		buffer := buf.NewSize(4096)
+		buffer.Extend(4096)
 		service.NewPacketBuffer(key, buffer, source, destination, nil)
 	}
 	connection := receiveUDPNATTestConnection(t, connections)
 	natConn := connection.conn.(*udpNATConn)
-	if len(natConn.packetChan) != cap(natConn.packetChan) {
-		t.Fatalf("packet queue length = %d, want %d", len(natConn.packetChan), cap(natConn.packetChan))
+	queued := int(service.diagnostics().QueueDepth)
+	if queued == 0 || queued >= 100 {
+		t.Fatalf("packet queue length = %d, want a byte-bounded partial queue", queued)
 	}
 	overflow := buf.NewPacket()
 	_, _ = overflow.WriteString("overflow")
@@ -261,17 +308,93 @@ func TestUDPNATOwnedPacketReleasedWhenQueueIsFull(t *testing.T) {
 	if overflow.Cap() != 0 {
 		t.Fatal("owned packet dropped from a full queue was not released")
 	}
-	if diagnostics := service.diagnostics(); diagnostics.QueueDrops != 1 {
-		t.Fatalf("queue drops = %d, want 1", diagnostics.QueueDrops)
+	if diagnostics := service.diagnostics(); diagnostics.QueueDrops == 0 {
+		t.Fatalf("queue drops = %d, want at least one byte-budget drop", diagnostics.QueueDrops)
+	} else if diagnostics.QueueDepth != int64(queued) {
+		t.Fatalf("queue diagnostics = depth %d, want %d", diagnostics.QueueDepth, queued)
 	}
-	for range 64 {
-		packet := <-natConn.packetChan
-		packet.Buffer.Release()
-		N.PutPacketBuffer(packet)
+	for {
+		natConn.packetAccess.Lock()
+		packet, loaded := natConn.dequeuePacketLocked()
+		natConn.packetAccess.Unlock()
+		if !loaded {
+			break
+		}
+		packet.buffer.Release()
+	}
+	if diagnostics := service.diagnostics(); diagnostics.QueueDepth != 0 {
+		t.Fatalf("queue drain diagnostics = depth %d, want 0", diagnostics.QueueDepth)
 	}
 }
 
-func TestUDPNATDiagnosticsReuseCacheMetrics(t *testing.T) {
+func TestUDPNATByteBudgetCountsPooledBackingCapacity(t *testing.T) {
+	connections := make(chan udpNATTestConnection, 1)
+	service := newUDPNATService(
+		&udpNATTestHandler{connections: connections},
+		func(key udpSessionKey, _ M.Socksaddr, _ M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+			return true, context.WithValue(context.Background(), udpNATContextKey{}, key), udpNATTestWriter{}, nil
+		},
+		time.Hour,
+	)
+	t.Cleanup(func() { _ = service.Close() })
+
+	source := M.ParseSocksaddr("192.0.2.10:53001")
+	destination := M.ParseSocksaddr("1.1.1.1:53")
+	key := udpSessionKey{Source: source.AddrPort(), Scope: udpSessionScopeLocalTC}
+
+	first := buf.NewSize(1200)
+	first.Extend(1200)
+	backingCap := first.Start() + cap(first.Bytes())
+	if backingCap <= first.RawCap() {
+		first.Release()
+		t.Fatalf("expected pooled 1200B buffer backingCap (%d) > RawCap (%d)", backingCap, first.RawCap())
+	}
+	service.NewPacketBuffer(key, first, source, destination, nil)
+	connection := receiveUDPNATTestConnection(t, connections)
+	natConn := connection.conn.(*udpNATConn)
+	if diagnostics := service.diagnostics(); diagnostics.QueueBytes < int64(backingCap) {
+		t.Fatalf("QueueBytes = %d, want at least backing capacity %d", diagnostics.QueueBytes, backingCap)
+	}
+
+	for range 150 {
+		buffer := buf.NewSize(1200)
+		buffer.Extend(1200)
+		service.NewPacketBuffer(key, buffer, source, destination, nil)
+	}
+	diagnostics := service.diagnostics()
+	if diagnostics.QueueDrops == 0 {
+		t.Fatalf("expected byte-budget drops for non-power-of-two pooled buffers, got QueueDrops=0 (depth=%d bytes=%d)", diagnostics.QueueDepth, diagnostics.QueueBytes)
+	}
+	if diagnostics.QueueBytes > udpNATSessionQueueLimit {
+		t.Fatalf("QueueBytes = %d exceeds session budget %d", diagnostics.QueueBytes, udpNATSessionQueueLimit)
+	}
+	maxExpectedPackets := int64(udpNATSessionQueueLimit / backingCap)
+	if diagnostics.QueueDepth > maxExpectedPackets {
+		t.Fatalf("QueueDepth = %d exceeds backing-capacity limit %d", diagnostics.QueueDepth, maxExpectedPackets)
+	}
+
+	overflow := buf.NewSize(1200)
+	overflow.Extend(1200)
+	service.NewPacketBuffer(key, overflow, source, destination, nil)
+	if overflow.Cap() != 0 {
+		t.Fatal("overflow non-power-of-two buffer was not released on drop")
+	}
+
+	for {
+		natConn.packetAccess.Lock()
+		packet, loaded := natConn.dequeuePacketLocked()
+		natConn.packetAccess.Unlock()
+		if !loaded {
+			break
+		}
+		packet.buffer.Release()
+	}
+	if diagnostics := service.diagnostics(); diagnostics.QueueDepth != 0 || diagnostics.QueueBytes != 0 {
+		t.Fatalf("after drain: depth=%d bytes=%d, want 0/0", diagnostics.QueueDepth, diagnostics.QueueBytes)
+	}
+}
+
+func TestUDPNATDiagnosticsTrackCreationAndEviction(t *testing.T) {
 	connections := make(chan udpNATTestConnection, 1025)
 	service := newUDPNATService(
 		&udpNATTestHandler{connections: connections},

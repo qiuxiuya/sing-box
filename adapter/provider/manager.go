@@ -3,9 +3,12 @@ package provider
 import (
 	"context"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 
+	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
@@ -24,11 +27,13 @@ type Manager struct {
 	ctx                 context.Context
 	logger              log.ContextLogger
 	registry            adapter.ProviderRegistry
+	watcherAccess       sync.Mutex
 	access              sync.Mutex
 	started             bool
 	stage               adapter.StartStage
 	providers           []adapter.Provider
 	providerByTag       map[string]adapter.Provider
+	watcher             *fswatch.Watcher
 	initialLoadComplete bool
 	onStarted           []func()
 }
@@ -70,6 +75,7 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
+		m.syncWatcher()
 		m.access.Lock()
 		m.initialLoadComplete = true
 		callbacks := m.onStarted
@@ -80,6 +86,73 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	}
 	return nil
+}
+
+func (m *Manager) syncWatcher() {
+	var providersToCheck []adapter.LocalFileProvider
+	func() {
+		m.watcherAccess.Lock()
+		defer m.watcherAccess.Unlock()
+		m.access.Lock()
+		oldWatcher := m.watcher
+		m.watcher = nil
+		var watchedProviders map[string][]adapter.LocalFileProvider
+		if m.started && m.stage >= adapter.StartStateStart {
+			for _, p := range m.providers {
+				localProvider, isLocal := p.(adapter.LocalFileProvider)
+				if !isLocal {
+					continue
+				}
+				watchPath := localProvider.WatchPath()
+				if watchPath == "" {
+					continue
+				}
+				if watchedProviders == nil {
+					watchedProviders = make(map[string][]adapter.LocalFileProvider)
+				}
+				watchedProviders[watchPath] = append(watchedProviders[watchPath], localProvider)
+			}
+		}
+		m.access.Unlock()
+		if oldWatcher != nil {
+			_ = oldWatcher.Close()
+		}
+		if len(watchedProviders) == 0 {
+			return
+		}
+		watcher, err := fswatch.NewWatcher(fswatch.Options{
+			Path: slices.Collect(maps.Keys(watchedProviders)),
+			Callback: func(path string) {
+				for _, p := range watchedProviders[path] {
+					p.ReloadFile()
+				}
+			},
+			Logger: m.logger,
+		})
+		if err != nil {
+			m.logger.Error(E.Cause(err, "create provider file watcher"))
+			return
+		}
+		err = watcher.Start()
+		if err != nil {
+			m.logger.Error(E.Cause(err, "watch provider files"))
+			return
+		}
+		m.access.Lock()
+		if !m.started {
+			m.access.Unlock()
+			_ = watcher.Close()
+			return
+		}
+		m.watcher = watcher
+		m.access.Unlock()
+		for _, providers := range watchedProviders {
+			providersToCheck = append(providersToCheck, providers...)
+		}
+	}()
+	for _, p := range providersToCheck {
+		p.ReloadFileIfChanged()
+	}
 }
 
 func (m *Manager) OnProvidersStarted(callback func()) {
@@ -95,18 +168,28 @@ func (m *Manager) OnProvidersStarted(callback func()) {
 
 func (m *Manager) Close() error {
 	monitor := taskmonitor.New(m.logger, C.StopTimeout)
+	m.watcherAccess.Lock()
 	m.access.Lock()
 	if !m.started {
 		m.access.Unlock()
+		m.watcherAccess.Unlock()
 		return nil
 	}
 	m.started = false
 	m.initialLoadComplete = false
 	m.onStarted = nil
+	oldWatcher := m.watcher
+	m.watcher = nil
 	providers := m.providers
 	m.providers = nil
 	m.access.Unlock()
 	var err error
+	if oldWatcher != nil {
+		err = E.Append(err, oldWatcher.Close(), func(err error) error {
+			return E.Cause(err, "close provider file watcher")
+		})
+	}
+	m.watcherAccess.Unlock()
 	for _, provider := range providers {
 		if closer, isCloser := provider.(io.Closer); isCloser {
 			monitor.Start("close provider/", provider.Type(), "[", provider.Tag(), "]")
@@ -148,7 +231,13 @@ func (m *Manager) Remove(tag string) error {
 	}
 	m.providers = append(m.providers[:index], m.providers[index+1:]...)
 	started := m.started
+	needSyncWatcher := started && m.stage >= adapter.StartStateStart
 	m.access.Unlock()
+	if needSyncWatcher {
+		if localProvider, isLocal := provider.(adapter.LocalFileProvider); isLocal && localProvider.WatchPath() != "" {
+			m.syncWatcher()
+		}
+	}
 	if started {
 		return common.Close(provider)
 	}
@@ -165,7 +254,6 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logFactory 
 		return err
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	if m.started {
 		if m.stage >= adapter.StartStateStart {
 			if contextStarter, ok := provider.(interface {
@@ -175,15 +263,23 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logFactory 
 				err = contextStarter.StartContext(m.ctx, startContext)
 				startContext.Close()
 				if err != nil {
+					m.access.Unlock()
+					_ = common.Close(provider)
 					return E.Cause(err, "start provider/", provider.Type(), "[", provider.Tag(), "]")
 				}
 			}
 		}
 	}
+	var replacedLocal bool
 	if existsProvider, loaded := m.providerByTag[tag]; loaded {
+		if localProvider, isLocal := existsProvider.(adapter.LocalFileProvider); isLocal && localProvider.WatchPath() != "" {
+			replacedLocal = true
+		}
 		if m.started {
 			err = common.Close(existsProvider)
 			if err != nil {
+				m.access.Unlock()
+				_ = common.Close(provider)
 				return E.Cause(err, "close provider", provider.Type(), "[", existsProvider.Tag(), "]")
 			}
 		}
@@ -197,5 +293,12 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logFactory 
 	}
 	m.providers = append(m.providers, provider)
 	m.providerByTag[tag] = provider
+	needSyncWatcher := m.started && m.stage >= adapter.StartStateStart
+	m.access.Unlock()
+	if needSyncWatcher {
+		if localProvider, isLocal := provider.(adapter.LocalFileProvider); replacedLocal || (isLocal && localProvider.WatchPath() != "") {
+			m.syncWatcher()
+		}
+	}
 	return nil
 }
