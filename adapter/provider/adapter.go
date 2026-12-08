@@ -233,8 +233,28 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 	}
 	defer a.checking.Store(false)
 	outbounds := a.Outbounds()
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
-	var resultAccess sync.Mutex
+	if len(outbounds) == 0 {
+		return result, nil
+	}
+	batchCtx, cancelBatch := context.WithCancel(a.ctx)
+	defer cancelBatch()
+	if ctx != nil && ctx != a.ctx {
+		if ctx.Err() != nil {
+			cancelBatch()
+		} else {
+			stopCancel := context.AfterFunc(ctx, cancelBatch)
+			defer stopCancel()
+		}
+	}
+	if batchCtx.Err() != nil {
+		return result, nil
+	}
+	b, _ := batch.New(batchCtx, batch.WithConcurrencyNum[any](10))
+	var (
+		resultAccess sync.Mutex
+		stored       = make(map[string]*adapter.URLTestHistory)
+		deleted      []string
+	)
 	checked := make(map[string]bool)
 	for _, detour := range outbounds {
 		tag := detour.Tag()
@@ -243,26 +263,41 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 		}
 		checked[tag] = true
 		b.Go(tag, func() (any, error) {
-			ctx, cancel := context.WithTimeout(a.ctx, a.timeout)
-			defer cancel()
-			t, err := urltest.URLTest(ctx, a.link, detour)
+			if batchCtx.Err() != nil {
+				return nil, nil
+			}
+			probeCtx, cancelProbe := context.WithTimeout(batchCtx, a.timeout)
+			defer cancelProbe()
+			t, err := urltest.URLTest(probeCtx, a.link, detour)
 			if err != nil {
+				if batchCtx.Err() != nil {
+					return nil, nil
+				}
 				a.logger.Debug("outbound ", tag, " unavailable: ", err)
-				a.history.DeleteURLTestHistory(tag)
+				resultAccess.Lock()
+				deleted = append(deleted, tag)
+				resultAccess.Unlock()
 			} else {
 				a.logger.Debug("outbound ", tag, " available: ", t, "ms")
-				a.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+				history := &adapter.URLTestHistory{
 					Time:  time.Now(),
 					Delay: t,
-				})
+				}
 				resultAccess.Lock()
 				result[tag] = t
+				stored[tag] = history
 				resultAccess.Unlock()
 			}
 			return nil, nil
 		})
 	}
 	b.Wait()
+	a.workerAccess.Lock()
+	if !a.closed && a.ctx.Err() == nil && a.history != nil && (len(stored) > 0 || len(deleted) > 0) {
+		a.history.UpdateURLTestHistory(stored, deleted)
+		a.history.NotifyUpdated()
+	}
+	a.workerAccess.Unlock()
 	return result, nil
 }
 

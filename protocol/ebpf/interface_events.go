@@ -29,9 +29,6 @@ func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	i.diagnostics.access.Lock()
-	i.networkGeneration++
-	i.diagnostics.access.Unlock()
 	// The raw netlink/default-interface monitors below are intentionally only
 	// responsible for keeping kernel attachments and host policy current. A
 	// network handover emits several transient topology states on Android (often
@@ -48,6 +45,7 @@ func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	networkGeneration := i.advanceNetworkGeneration()
 	i.setDefaultInterfaceName(i.currentDefaultInterfaceName())
 	i.udpNat.Purge()
 	if err := i.udpReplySockets.reset(); err != nil {
@@ -60,15 +58,73 @@ func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 			i.requestCgroupRecoveryExpirySweep()
 		}
 	}
-	if backend := i.tcBackend(); backend != nil {
-		generation := uint32(i.networkGeneration)
-		if generation == 0 {
-			generation = 1
+	if !i.applyTCNetworkGenerationLocked(tcNetworkGeneration(networkGeneration)) {
+		i.notifyTCInterfaceUpdate()
+	}
+}
+
+func tcNetworkGeneration(networkGeneration uint64) uint32 {
+	generation := uint32(networkGeneration)
+	if generation == 0 {
+		return 1
+	}
+	return generation
+}
+
+func (i *Inbound) ensureNetworkGeneration() uint64 {
+	i.diagnostics.access.Lock()
+	if i.networkGeneration == 0 {
+		i.networkGeneration = 1
+	}
+	generation := i.networkGeneration
+	i.diagnostics.access.Unlock()
+	return generation
+}
+
+func (i *Inbound) advanceNetworkGeneration() uint64 {
+	i.diagnostics.access.Lock()
+	if i.networkGeneration == 0 {
+		// TC startup initializes backends at effective generation 1 when
+		// networkGeneration is still 0, so the first coordinated handover must
+		// advance from 1 to 2 to revoke startup private delivery gates.
+		i.networkGeneration = 1
+	}
+	i.networkGeneration++
+	if uint32(i.networkGeneration) == 0 {
+		i.networkGeneration++
+	}
+	generation := i.networkGeneration
+	i.diagnostics.access.Unlock()
+	return generation
+}
+
+func (i *Inbound) applyTCNetworkGenerationLocked(generation uint32) bool {
+	tcDataPlane := i.tcDataPlaneInstance()
+	if tcDataPlane == nil || tcDataPlane.IsClosed() {
+		i.tcDataPlaneAccess.Lock()
+		if i.tcDataPlane == tcDataPlane {
+			i.pendingTCNetworkGeneration = 0
 		}
-		if err := backend.SetNetworkGeneration(generation); err != nil {
-			i.interfaceWarnings.reconcile.warn(i.logger, "advance TC eBPF network generation after network change: ", err)
+		i.tcDataPlaneAccess.Unlock()
+		return true
+	}
+	err := tcDataPlane.SetNetworkGeneration(generation)
+	i.tcDataPlaneAccess.Lock()
+	if i.tcDataPlane == tcDataPlane {
+		if err != nil {
+			i.pendingTCNetworkGeneration = generation
+		} else {
+			i.pendingTCNetworkGeneration = 0
 		}
 	}
+	i.tcDataPlaneAccess.Unlock()
+	if err != nil {
+		if i.logger != nil {
+			i.interfaceWarnings.reconcile.warn(i.logger, "advance TC eBPF network generation after network change: ", err)
+		}
+		return false
+	}
+	return true
 }
 
 func (i *Inbound) currentNetworkGeneration() uint64 {

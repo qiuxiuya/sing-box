@@ -47,6 +47,13 @@ func TestPlatformVPNRouteBypassWithoutAddressSets(t *testing.T) {
 				Inet6RouteAddress:        []netip.Prefix{netip.MustParsePrefix("2000::/3")},
 				Inet4RouteExcludeAddress: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 			}
+			wantOptions := options
+			if autoRedirect {
+				wantOptions.Inet4RouteAddress = nil
+				wantOptions.Inet6RouteAddress = nil
+				wantOptions.Inet4RouteExcludeAddress = nil
+				wantOptions.Inet6RouteExcludeAddress = nil
+			}
 			stop := errors.New("stop before opening a real VPN interface")
 			opened := false
 			platform := &routeBypassTestPlatform{open: func(got *tun.Options, bypass bool) (tun.Tun, error) {
@@ -54,8 +61,8 @@ func TestPlatformVPNRouteBypassWithoutAddressSets(t *testing.T) {
 				if want := C.IsAndroid && autoRedirect; bypass != want {
 					t.Errorf("VPN route bypass = %v, want %v without address sets", bypass, want)
 				}
-				if !reflect.DeepEqual(*got, options) {
-					t.Errorf("platform options changed: got %+v, want %+v", *got, options)
+				if !reflect.DeepEqual(*got, wantOptions) {
+					t.Errorf("platform options changed: got %+v, want %+v", *got, wantOptions)
 				}
 				return nil, stop
 			}}
@@ -78,6 +85,9 @@ func TestPlatformVPNRouteBypassWithoutAddressSets(t *testing.T) {
 			}
 			if !opened {
 				t.Fatal("platform interface was not opened")
+			}
+			if !reflect.DeepEqual(inbound.tunOptions, options) {
+				t.Errorf("inbound tunOptions modified: got %+v, want %+v", inbound.tunOptions, options)
 			}
 		})
 	}

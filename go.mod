@@ -38,28 +38,28 @@ require (
 	github.com/sagernet/cors v1.2.1
 	github.com/sagernet/cronet-go v0.0.0-20261126083600-ccefd17767e7
 	github.com/sagernet/cronet-go/all v0.0.0-20261126083600-ccefd17767e7
-	github.com/sagernet/fswatch v0.1.2
+	github.com/sagernet/fswatch v0.1.3-0.20261206004412-0f3da2cc8c36
 	github.com/sagernet/gliderssh v0.3.4-0.20261023092853-e0cad6d28647
 	github.com/sagernet/gomobile v0.1.12
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b
-	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1
-	github.com/sagernet/sing v0.9.7-0.20261127131308-bbcd8ecc42a3
-	github.com/sagernet/sing-anytls v0.0.0-20261124060518-f3865241cc12
-	github.com/sagernet/sing-cloudflared v0.1.4-0.20261125132439-71e2e5ed8ed0
-	github.com/sagernet/sing-mux v0.3.10-0.20261125130604-1dd833b8fc3a
-	github.com/sagernet/sing-openconnect v0.1.1-0.20261126032024-bc53c1ef8ca9
+	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
+	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
+	github.com/sagernet/sing-anytls v0.0.0-20261130041010-3d7db6ab4eb1
+	github.com/sagernet/sing-cloudflared v0.1.4-0.20261130041832-2a193a6e353e
+	github.com/sagernet/sing-mux v0.3.10-0.20261130041448-9cdc0254e52b
+	github.com/sagernet/sing-openconnect v0.1.1-0.20261203142752-e51fea22dc3c
 	github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-28a40b4ceb1f
-	github.com/sagernet/sing-quic v0.7.2-0.20261126024618-27f15a98d9c9
+	github.com/sagernet/sing-quic v0.7.2-0.20261203141856-2c66a5f5ee95
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20260929204512-65740e0f0e3e
-	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261110092058-52ade8ab7e95
-	github.com/sagernet/sing-shadowtls v0.2.2-0.20261125124310-5028b2558ebf
-	github.com/sagernet/sing-snell v0.0.0-20261125120456-6dfe590430a8
-	github.com/sagernet/sing-tun v0.9.7-0.20261126024559-1a13df1ac21f
+	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6
+	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db
+	github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496
+	github.com/sagernet/sing-tun v0.9.7-0.20261206005929-95b95fdbf4fc
 	github.com/sagernet/sing-usbip v0.0.0-20260817040617-28bd42667eca
-	github.com/sagernet/sing-vmess v0.2.9-0.20261124075649-4acc92a6f6c6
+	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1
-	github.com/sagernet/tailscale v1.106.1-sing-box-1.15-mod.1
+	github.com/sagernet/tailscale v1.106.3-sing-box-1.15-mod.1
 	github.com/sagernet/wireguard-go v0.0.8-0.20261126003404-5825d8004736
 	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854
 	github.com/spf13/cobra v1.10.2
@@ -80,24 +80,28 @@ require (
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
+	gopkg.in/yaml.v3 v3.0.1
 	howett.net/plist v1.0.1
 )
 
+require github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
+
 replace (
-	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261126120001-36dc3fd22882
-	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261127162816-b9d9b83daddf
-	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261125081744-08981c57ec31
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261127162851-680b92488c5d
-	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261126085318-32cdba1b822c
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261126054119-6ba2b41fb95d
-	github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.1-sing-box-1.15-mod.1.0.20261126083945-24a740396f88
+	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.4.0.20261207074328-1ff11bd6689d
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261204084827-0069fddb164f
+	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206123019-d77c46804c5b
+	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261206123143-405ebd5fad3b
+	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206123335-53a891faf494
+	github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.3-sing-box-1.15-mod.1.0.20261204143253-d8e0fd9281c1
 	github.com/sagernet/wireguard-go => github.com/reF1nd/wireguard-go v0.0.8-0.20261126060006-feba8217c4a5
 )
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	filippo.io/hpke v0.4.0 // indirect
-	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.3
+	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.4
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/ajg/form v1.5.1 // indirect
 	github.com/akutz/memconn v0.1.0 // indirect
@@ -107,7 +111,6 @@ require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be // indirect
 	github.com/axiomhq/hyperloglog v0.2.6 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
-	github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
 	github.com/clipperhouse/uax29/v2 v2.2.0 // indirect
 	github.com/coreos/go-iptables v0.8.0 // indirect
 	github.com/coreos/go-oidc/v3 v3.17.0 // indirect
@@ -115,7 +118,7 @@ require (
 	github.com/dgrijalva/jwt-go/v4 v4.0.0-preview1 // indirect
 	github.com/dgryski/go-camellia v0.0.0-20191119043421-69a8a13fb23d // indirect
 	github.com/dgryski/go-metro v0.0.0-20250106013310-edb8663e5e33 // indirect
-	github.com/ebitengine/purego v0.10.0 // indirect
+	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/florianl/go-nfqueue/v2 v2.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.3 // indirect
@@ -212,7 +215,6 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v1.0.1 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
-	gopkg.in/yaml.v3 v3.0.1
 	lukechampine.com/blake3 v1.3.0 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )

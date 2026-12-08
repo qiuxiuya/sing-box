@@ -8,15 +8,14 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 )
 
-func (s *StartedService) GetEBPFDiagnostics(_ context.Context, request *EBPFDiagnosticsRequest) (*EBPFDiagnosticsResponse, error) {
+func (s *StartedService) GetEBPFDiagnostics(ctx context.Context, request *EBPFDiagnosticsRequest) (*EBPFDiagnosticsResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	s.serviceAccess.RLock()
 	defer s.serviceAccess.RUnlock()
 	if s.serviceStatus.Status != ServiceStatus_STARTED || s.instance == nil {
 		return nil, os.ErrInvalid
 	}
-	// Keep the response-level schema version available even when no eBPF
-	// inbound is running. It versions the complete response, including the
-	// process-wide kernel runtime section.
 	response := &EBPFDiagnosticsResponse{SchemaVersion: adapter.EBPFDiagnosticsSchemaVersion}
 	if s.instance.inboundManager == nil {
 		return response, nil
@@ -28,7 +27,7 @@ func (s *StartedService) GetEBPFDiagnostics(_ context.Context, request *EBPFDiag
 		}
 		entry := marshalEBPFDiagnostics(provider.EBPFDiagnostics())
 		if request.GetDeep() {
-			entry.KernelRuntime = marshalEBPFKernelRuntime(provider.EBPFKernelRuntime())
+			entry.KernelRuntime = marshalEBPFKernelRuntime(provider.EBPFKernelRuntime(ctx))
 			response.KernelRuntime = mergeEBPFKernelRuntime(response.KernelRuntime, entry.KernelRuntime)
 		}
 		response.Inbounds = append(response.Inbounds, entry)
@@ -47,154 +46,165 @@ func marshalEBPFKernelRuntime(source adapter.EBPFKernelRuntimeDiagnostics) *EBPF
 	}
 	for _, program := range source.Programs {
 		destination.Programs = append(destination.Programs, &EBPFProgramDiagnostics{
-			Id:       program.ID,
-			Name:     program.Name,
-			Type:     program.Type,
-			MapCount: int32(program.MapCount),
-			MapIDs:   program.MapIDs,
+			Id: program.ID, Name: program.Name, Type: program.Type,
+			MapCount: int32(program.MapCount), MapIDs: program.MapIDs,
 		})
 	}
 	for _, item := range source.MapOccupancy.Maps {
-		destination.MapOccupancy.Maps = append(destination.MapOccupancy.Maps, &EBPFMapDiagnostics{
-			Id:                item.ID,
-			Name:              item.Name,
-			Category:          item.Category,
-			Type:              item.Type,
-			MaxEntries:        item.MaxEntries,
-			KeySize:           item.KeySize,
-			ValueSize:         item.ValueSize,
-			Flags:             item.Flags,
-			Entries:           item.Entries,
-			Pressure:          item.Pressure,
-			Supported:         item.Supported,
-			Error:             item.Error,
-			OccupancyMode:     item.OccupancyMode,
-			EvictionMode:      item.EvictionMode,
-			AdmissionCritical: item.AdmissionCritical,
-		})
+		destinationMap := &EBPFMapDiagnostics{
+			Metadata: &EBPFMapSemantics{
+				Purpose: item.Metadata.Purpose, Lifecycle: item.Metadata.Lifecycle,
+				Observable: item.Metadata.Observable, Observation: item.Metadata.Observation,
+				WarningPercent: item.Metadata.WarningPercent, CriticalPercent: item.Metadata.CriticalPercent,
+			},
+			Id: item.ID, Name: item.Name, Category: item.Category, Type: item.Type,
+			MaxEntries: item.MaxEntries, KeySize: item.KeySize, ValueSize: item.ValueSize,
+			Flags: item.Flags, Entries: item.Entries, Pressure: item.Pressure,
+			Supported: item.Supported, Error: item.Error, OccupancyMode: item.OccupancyMode,
+			EvictionMode: item.EvictionMode, AdmissionCritical: item.AdmissionCritical,
+			AllocationMode: item.AllocationMode, OccupancyReason: item.OccupancyReason,
+		}
+		for _, count := range item.EntryBreakdown {
+			destinationMap.EntryBreakdown = append(destinationMap.EntryBreakdown, &EBPFMapEntryCount{Kind: count.Kind, Entries: count.Entries})
+		}
+		destination.MapOccupancy.Maps = append(destination.MapOccupancy.Maps, destinationMap)
 	}
 	return destination
 }
 
 func marshalEBPFDiagnostics(source adapter.EBPFRuntimeDiagnostics) *EBPFInboundDiagnostics {
+	udpReceive := make([]*EBPFUDPReceiveDiagnostics, 0, len(source.UDP.Receive))
+	for _, receive := range source.UDP.Receive {
+		udpReceive = append(udpReceive, &EBPFUDPReceiveDiagnostics{
+			Listener: receive.Listener, GroEnabled: receive.GROEnabled, ReadBuffer: int64(receive.ReadBuffer),
+			BatchSize: int64(receive.BatchSize), MaxBatch: receive.MaxBatch, PartialBatches: receive.PartialBatches,
+			KernelDrops: receive.KernelDrops, ReadBatches: receive.ReadBatches, FullBatches: receive.FullBatches,
+			ReceivedMessages: receive.ReceivedMessages, Datagrams: receive.Datagrams,
+			GroPackets: receive.GROPackets, GroSegments: receive.GROSegments, Truncated: receive.Truncated,
+		})
+	}
 	destination := &EBPFInboundDiagnostics{
-		ObservedAt:                      source.ObservedAt.UnixMilli(),
-		Tag:                             source.Tag,
-		State:                           source.State,
-		LocalEnabled:                    source.LocalEnabled,
-		LocalDataPlane:                  source.LocalDataPlane,
-		LocalCgroupAttachMode:           source.LocalCgroupAttachMode,
-		LocalSelfBypassDecision:         source.LocalSelfBypassDecision,
-		LocalSelfBypassProducer:         source.LocalSelfBypassProducer,
-		LocalSelfBypassVisibility:       source.LocalSelfBypassVisibility,
-		LocalSelfBypassCleanup:          source.LocalSelfBypassCleanup,
-		LocalSelfBypassReclaim:          source.LocalSelfBypassReclaim,
-		LocalSelfBypassAttachment:       source.LocalSelfBypassAttachment,
-		LocalSelfBypassFallbackReason:   source.LocalSelfBypassFallbackReason,
-		LocalSelfBypassReclaimAttempts:  source.LocalSelfBypassReclaimAttempts,
-		LocalSelfBypassReclaimedSockets: source.LocalSelfBypassReclaimedSockets,
-		LocalSelfBypassReclaimFailures:  source.LocalSelfBypassReclaimFailures,
-		LocalSelfBypassReclaimLastAt:    optionalUnixMillis(source.LocalSelfBypassReclaimLastAt),
-		LocalSelfBypassStorageFailures:  source.LocalSelfBypassStorageFailures,
-		LocalSelfBypassCookieFallbacks:  source.LocalSelfBypassCookieFallbacks,
-		LocalUdpCleanupMode:             source.LocalUDPCleanupMode,
-		LocalUdpUserspaceCleanupMode:    source.LocalUDPUserspaceCleanupMode,
-		LocalUdpStorageMode:             source.LocalUDPStorageMode,
-		LocalUdpTimeMode:                source.LocalUDPTimeMode,
-		LocalUdpState:                   source.LocalUDPState,
-		LocalUdpRecoveryMode:            source.LocalUDPRecoveryMode,
-		LocalUdpMapPressure:             source.LocalUDPMapPressure,
-		LocalUdpNetworkGeneration:       source.LocalUDPNetworkGeneration,
-		LocalUdpReleaseObserver:         source.LocalUDPReleaseObserver,
-		LocalUdpReleaseFallbackReason:   source.LocalUDPReleaseFallbackReason,
-		LocalUdpReleaseProgram:          source.LocalUDPReleaseProgram,
-		SharedEnabled:                   source.SharedEnabled,
-		SharedDataPlane:                 source.SharedDataPlane,
-		FakeIPICMPReply:                 source.FakeIPICMPReply,
-		TcBackendMode:                   source.TCBackendMode,
-		TcListenerLookupMode:            source.TCListenerLookupMode,
-		TcAttachmentMode:                source.TCAttachmentMode,
-		TcDeliveryInterface:             source.TCDeliveryInterface,
-		TcNetworkNamespace:              source.TCNetworkNamespace,
-		TcDeliveryInterfaceIndex:        int32(source.TCDeliveryInterfaceIndex),
-		TcRoutingMark:                   source.TCRoutingMark,
-		TcRoutingTable:                  int32(source.TCRoutingTable),
-		TcRoutingPriority:               int32(source.TCRoutingPriority),
-		TcRoutingSlot:                   int32(source.TCRoutingSlot),
-		TcAttachmentCount:               int32(source.TCAttachmentCount),
-		TcRetiredAttachmentCount:        int32(source.TCRetiredAttachmentCount),
-		TcRetiredDeliveryCount:          int32(source.TCRetiredDeliveryCount),
-		TcRequiresRebuild:               source.TCRequiresRebuild,
-		TcHealthStatus:                  source.TCHealthStatus,
-		TcLastHealthCheckAt:             optionalUnixMillis(source.TCLastHealthCheckAt),
-		TcLastReconcileAt:               optionalUnixMillis(source.TCLastReconcileAt),
-		TcNetworkGeneration:             source.TCNetworkGeneration,
-		TcReturnSweepEntries:            source.TCReturnSweepEntries,
-		TcReturnSweepCapacity:           source.TCReturnSweepCapacity,
-		TcReturnSweepScanned:            source.TCReturnSweepScanned,
-		TcReturnSweepRemoved:            source.TCReturnSweepRemoved,
-		TcAssignmentSweepUsageKnown:     source.TCAssignmentSweepUsageKnown,
-		TcReturnSweepUsageKnown:         source.TCReturnSweepUsageKnown,
-		TcAssignmentSweepFailureMap:     source.TCAssignmentSweepFailureMap,
-		TcAssignmentSweepEntries:        source.TCAssignmentSweepEntries,
-		TcAssignmentSweepMissing:        source.TCAssignmentSweepMissing,
-		TcAssignmentSweepSuperseded:     source.TCAssignmentSweepSuperseded,
-		TcAssignmentSweepInFlight:       source.TCAssignmentSweepInFlight,
-		TcAssignmentSweepCapacity:       source.TCAssignmentSweepCapacity,
-		TcAssignmentSweepPressure:       source.TCAssignmentSweepPressure,
-		TcAssignmentSweepRuns:           source.TCAssignmentSweepRuns,
-		TcAssignmentSweepPartial:        source.TCAssignmentSweepPartial,
-		TcAssignmentSweepFailure:        source.TCAssignmentSweepFailure,
-		TcAssignmentSweepLastAt:         optionalUnixMillis(source.TCAssignmentSweepLastAt),
-		TcAssignmentSweepPartialAt:      optionalUnixMillis(source.TCAssignmentSweepPartialAt),
-		CgroupRecoveryRingbufDrops:      source.CgroupRecoveryRingbufDrops,
-		CgroupRecoveryQueueOverflows:    source.CgroupRecoveryQueueOverflows,
-		CgroupRecoveryQueueOverflowAt:   optionalUnixMillis(source.CgroupRecoveryQueueOverflowAt),
-		LastError:                       source.LastError,
-		LastErrorAt:                     optionalUnixMillis(source.LastErrorAt),
-		LastRecoveryAt:                  optionalUnixMillis(source.LastRecoveryAt),
-		RecoveryPending:                 source.RecoveryPending,
-		RecoveryUnrecoverable:           source.RecoveryUnrecoverable,
-		NextRetryAt:                     optionalUnixMillis(source.NextRetryAt),
-		LocalBypassRuleSet:              marshalEBPFBypassRuleSetDiagnostics(source.LocalBypassRuleSet),
-		SharedBypassRuleSet:             marshalEBPFBypassRuleSetDiagnostics(source.SharedBypassRuleSet),
-		PolicyEpoch: &EBPFPolicyEpochDiagnostics{
-			LocalConfirmed:  source.PolicyEpoch.LocalConfirmed,
-			LocalExpected:   source.PolicyEpoch.LocalExpected,
-			SharedConfirmed: source.PolicyEpoch.SharedConfirmed,
-			SharedExpected:  source.PolicyEpoch.SharedExpected,
-			Converged:       source.PolicyEpoch.Converged,
+		Selections: marshalEBPFSelections(source.Selections),
+		InstanceID: source.InstanceID,
+		ObservedAt: source.ObservedAt.UnixMilli(),
+		Tag:        source.Tag,
+		State:      source.State,
+		Local: &EBPFPathDiagnostics{
+			Enabled: source.Local.Enabled, DataPlane: source.Local.DataPlane,
+			CgroupAttachMode: source.Local.CgroupAttachMode,
+			BypassRuleSet:    marshalEBPFBypassRuleSetDiagnostics(source.Local.BypassRuleSet),
 		},
-		UdpSessionCount: int64(source.UDPSessionCount),
-		UdpNAT: &EBPFUDPNATDiagnostics{
-			ActiveSessions:                 int64(source.UDPNAT.ActiveSessions),
-			CreatedSessions:                source.UDPNAT.CreatedSessions,
-			CapacityEvictions:              source.UDPNAT.CapacityEvictions,
-			QueueDrops:                     source.UDPNAT.QueueDrops,
-			SocketReleaseEvents:            source.UDPNAT.SocketReleaseEvents,
-			SocketReleaseMatched:           source.UDPNAT.SocketReleaseMatched,
-			PendingReleaseCapacityRejected: source.UDPNAT.PendingReleaseCapacityRejected,
-			RedirectAdmissionFailures:      source.UDPNAT.RedirectAdmissionFailures,
-			UdpTokenAdmissionFailures:      source.UDPNAT.UDPTokenAdmissionFailures,
-			UdpTokenReverseFailures:        source.UDPNAT.UDPTokenReverseFailures,
-			UdpPeerAdmissionFailures:       source.UDPNAT.UDPPeerAdmissionFailures,
-			TcpPeerAdmissionFailures:       source.UDPNAT.TCPPeerAdmissionFailures,
-			UdpRecoveryAdmissionFailures:   source.UDPNAT.UDPRecoveryAdmissionFailures,
+		Shared: &EBPFPathDiagnostics{
+			Enabled: source.Shared.Enabled, DataPlane: source.Shared.DataPlane,
+			BypassRuleSet: marshalEBPFBypassRuleSetDiagnostics(source.Shared.BypassRuleSet),
 		},
-		UdpReplySockets: &EBPFUDPReplySocketDiagnostics{
-			Count:            source.UDPReplySockets.Count,
-			Peak:             source.UDPReplySockets.Peak,
-			Evicted:          source.UDPReplySockets.Evicted,
-			CapacityRejected: source.UDPReplySockets.CapacityRejected,
+		SelfBypass: &EBPFSelfBypassDiagnostics{
+			Decision: source.SelfBypass.Decision, Producer: source.SelfBypass.Producer,
+			Visibility: source.SelfBypass.Visibility, Cleanup: source.SelfBypass.Cleanup,
+			Reclaim: source.SelfBypass.Reclaim, Attachment: source.SelfBypass.Attachment,
+			FallbackReason:   source.SelfBypass.FallbackReason,
+			ReclaimAttempts:  source.SelfBypass.ReclaimAttempts,
+			ReclaimedSockets: source.SelfBypass.ReclaimedSockets,
+			ReclaimFailures:  source.SelfBypass.ReclaimFailures,
+			ReclaimLastAt:    optionalUnixMillis(source.SelfBypass.ReclaimLastAt),
+			StorageFailures:  source.SelfBypass.StorageFailures,
+			CookieFallbacks:  source.SelfBypass.CookieFallbacks,
 		},
+		Tc: &EBPFTCStatus{
+			BackendMode: source.TC.BackendMode, ListenerLookupMode: source.TC.ListenerLookupMode, UdpListenerLookupMode: source.TC.UDPListenerLookupMode, UdpListenerLookupFallback: source.TC.UDPListenerLookupFallback,
+			AttachmentMode: source.TC.AttachmentMode, DeliveryInterface: source.TC.DeliveryInterface,
+			DeliveryInterfaceIndex: int32(source.TC.DeliveryInterfaceIndex), NetworkNamespace: source.TC.NetworkNamespace,
+			RoutingMark: source.TC.RoutingMark, RoutingTable: int32(source.TC.RoutingTable),
+			RoutingPriority: int32(source.TC.RoutingPriority), RoutingSlot: int32(source.TC.RoutingSlot),
+			AttachmentCount: int32(source.TC.AttachmentCount), RetiredAttachmentCount: int32(source.TC.RetiredAttachmentCount),
+			RetiredDeliveryCount: int32(source.TC.RetiredDeliveryCount), RequiresRebuild: source.TC.RequiresRebuild,
+			HealthStatus: source.TC.HealthStatus, LastHealthCheckAt: optionalUnixMillis(source.TC.LastHealthCheckAt),
+			LastReconcileAt: optionalUnixMillis(source.TC.LastReconcileAt), NetworkGeneration: source.TC.NetworkGeneration,
+			Assignment: &EBPFTCAssignmentStatus{
+				UsageKnown: source.TC.Assignment.UsageKnown, Entries: source.TC.Assignment.Entries,
+				Capacity: source.TC.Assignment.Capacity, SampledPeak: source.TC.Assignment.SampledPeak,
+				Pressure: source.TC.Assignment.Pressure, Runs: source.TC.Assignment.Runs,
+				Partial: source.TC.Assignment.Partial, Scanned: source.TC.Assignment.Scanned,
+				Removed: source.TC.Assignment.Removed, Missing: source.TC.Assignment.Missing,
+				Superseded: source.TC.Assignment.Superseded, InFlight: source.TC.Assignment.InFlight,
+				Complete: source.TC.Assignment.Complete, Failure: source.TC.Assignment.Failure,
+				FailureMap: source.TC.Assignment.FailureMap, LastAt: optionalUnixMillis(source.TC.Assignment.LastAt),
+				PartialAt: optionalUnixMillis(source.TC.Assignment.PartialAt),
+			},
+			Returns: &EBPFTCReturnStatus{
+				UsageKnown: source.TC.Returns.UsageKnown, Entries: source.TC.Returns.Entries,
+				Capacity: source.TC.Returns.Capacity, SampledPeak: source.TC.Returns.SampledPeak,
+				Scanned: source.TC.Returns.Scanned, Removed: source.TC.Returns.Removed,
+			},
+		},
+		Udp: &EBPFUDPStatus{
+			SessionCount: int64(source.UDP.SessionCount), CleanupMode: source.UDP.CleanupMode,
+			UserspaceCleanupMode: source.UDP.UserspaceCleanupMode, StorageMode: source.UDP.StorageMode,
+			TimeMode: source.UDP.TimeMode, State: source.UDP.State,
+			RecoveryMode: source.UDP.RecoveryMode, MapPressure: source.UDP.MapPressure,
+			NetworkGeneration: source.UDP.NetworkGeneration, ReleaseObserver: source.UDP.ReleaseObserver,
+			ReleaseFallbackReason: source.UDP.ReleaseFallbackReason, ReleaseProgram: source.UDP.ReleaseProgram,
+			Receive: udpReceive,
+			Nat: &EBPFUDPNATDiagnostics{
+				ActiveSessions: int64(source.UDP.NAT.ActiveSessions), CreatedSessions: source.UDP.NAT.CreatedSessions,
+				CapacityEvictions: source.UDP.NAT.CapacityEvictions, QueueDrops: source.UDP.NAT.QueueDrops,
+				QueueDepth: int64(source.UDP.NAT.QueueDepth), QueueCapacity: int64(source.UDP.NAT.QueueCapacity),
+				QueueBytes: int64(source.UDP.NAT.QueueBytes), QueueByteCapacity: int64(source.UDP.NAT.QueueByteCapacity),
+				WriteCalls: source.UDP.NAT.WriteCalls, WriteBatches: source.UDP.NAT.WriteBatches, WritePackets: source.UDP.NAT.WritePackets,
+				SocketReleaseEvents: source.UDP.NAT.SocketReleaseEvents, SocketReleaseMatched: source.UDP.NAT.SocketReleaseMatched,
+				PendingReleaseCapacityRejected: source.UDP.NAT.PendingReleaseCapacityRejected,
+				RedirectAdmissionFailures:      source.UDP.NAT.RedirectAdmissionFailures,
+				UdpTokenAdmissionFailures:      source.UDP.NAT.UDPTokenAdmissionFailures,
+				UdpTokenReverseFailures:        source.UDP.NAT.UDPTokenReverseFailures,
+				UdpPeerAdmissionFailures:       source.UDP.NAT.UDPPeerAdmissionFailures,
+				TcpPeerAdmissionFailures:       source.UDP.NAT.TCPPeerAdmissionFailures,
+				UdpRecoveryAdmissionFailures:   source.UDP.NAT.UDPRecoveryAdmissionFailures,
+				SendBusyDrops:                  source.UDP.NAT.SendBusyDrops,
+				SendTooLargeDrops:              source.UDP.NAT.SendTooLargeDrops,
+			},
+			ReplySockets: &EBPFUDPReplySocketDiagnostics{
+				Count: source.UDP.ReplySockets.Count, Peak: source.UDP.ReplySockets.Peak,
+				Evicted: source.UDP.ReplySockets.Evicted, CapacityRejected: source.UDP.ReplySockets.CapacityRejected,
+			},
+		},
+		Recovery: &EBPFRecoveryStatus{
+			CgroupRingbufDropsKnown: source.Recovery.CgroupRingbufDropsKnown,
+			CgroupDeadlineOverflows: source.Recovery.CgroupDeadlineOverflows,
+			CgroupReaderFailures:    source.Recovery.CgroupReaderFailures,
+			CgroupSweeps:            source.Recovery.CgroupSweeps,
+			CgroupPartialSweeps:     source.Recovery.CgroupPartialSweeps,
+			CgroupSweepFailures:     source.Recovery.CgroupSweepFailures,
+			LastError:               source.Recovery.LastError, CurrentIssue: source.Recovery.CurrentIssue,
+			LastErrorAt: optionalUnixMillis(source.Recovery.LastErrorAt), LastRecoveryAt: optionalUnixMillis(source.Recovery.LastRecoveryAt),
+			Pending: source.Recovery.Pending, Unrecoverable: source.Recovery.Unrecoverable,
+			NextRetryAt: optionalUnixMillis(source.Recovery.NextRetryAt), CgroupRingbufDrops: source.Recovery.CgroupRingbufDrops,
+			CgroupQueueOverflows:  source.Recovery.CgroupQueueOverflows,
+			CgroupQueueOverflowAt: optionalUnixMillis(source.Recovery.CgroupQueueOverflowAt),
+		},
+		Policy: &EBPFPolicyStatus{Epoch: &EBPFPolicyEpochDiagnostics{
+			LocalConfirmed: source.Policy.Epoch.LocalConfirmed, LocalExpected: source.Policy.Epoch.LocalExpected,
+			SharedConfirmed: source.Policy.Epoch.SharedConfirmed, SharedExpected: source.Policy.Epoch.SharedExpected,
+			Converged: source.Policy.Epoch.Converged,
+		}},
+		FakeIPICMPReply:   source.FakeIPICMPReply,
+		WaitingRoles:      source.WaitingRoles,
+		WaitingInterfaces: source.WaitingInterfaces,
 		Counters: &EBPFCounters{
 			AssignmentLookupFailures:      source.Counters.AssignmentLookupFailures,
+			AssignmentLookupMissing:       source.Counters.AssignmentLookupMissing,
+			AssignmentLookupStale:         source.Counters.AssignmentLookupStale,
 			TcSocketLookupFailures:        source.Counters.TCSocketLookupFailures,
 			TcSKAssignFailures:            source.Counters.TCSKAssignFailures,
 			TcAssignmentUpdateFailures:    source.Counters.TCAssignmentUpdateFailures,
 			TcReturnUpdateFailures:        source.Counters.TCReturnUpdateFailures,
 			TcReturnConflicts:             source.Counters.TCReturnConflicts,
 			TcReturnLookupFailures:        source.Counters.TCReturnLookupFailures,
+			TcReturnFlowMissing:           source.Counters.TCReturnFlowMissing,
+			TcReturnGenerationMismatch:    source.Counters.TCReturnGenerationMismatch,
+			TcReturnFragmentMissing:       source.Counters.TCReturnFragmentMissing,
+			TcReturnFragmentExpired:       source.Counters.TCReturnFragmentExpired,
+			ProcessOwnerUpdateFailures:    source.Counters.ProcessOwnerUpdateFailures,
+			ProcessMetadataUpdateFailures: source.Counters.ProcessMetadataUpdateFailures,
 			TcLocalFragmentPasses:         source.Counters.TCLocalFragmentPasses,
 			TcSharedFragmentPasses:        source.Counters.TCSharedFragmentPasses,
 			TokenReservationFailures:      source.Counters.TokenReservationFailures,
@@ -202,36 +212,56 @@ func marshalEBPFDiagnostics(source adapter.EBPFRuntimeDiagnostics) *EBPFInboundD
 			SharedIngressFragmentPasses:   source.Counters.SharedIngressFragmentPasses,
 			SharedEgressFragmentPasses:    source.Counters.SharedEgressFragmentPasses,
 			SharedReconcileFailures:       source.Counters.SharedReconcileFailures,
-			RecoveryAttempts:              source.Counters.RecoveryAttempts,
-			RecoverySuccesses:             source.Counters.RecoverySuccesses,
-			RecoveryFailures:              source.Counters.RecoveryFailures,
-			FakeIPICMPReplies:             source.Counters.FakeIPICMPReplies,
+			RecoveryAttempts:              source.Counters.RecoveryAttempts, RecoverySuccesses: source.Counters.RecoverySuccesses,
+			RecoveryFailures: source.Counters.RecoveryFailures, FakeIPICMPReplies: source.Counters.FakeIPICMPReplies,
 			FakeIPICMPPassThrough:         source.Counters.FakeIPICMPPassThrough,
 			FakeIPICMPRewriteFailureDrops: source.Counters.FakeIPICMPRewriteFailureDrops,
 		},
 	}
+	for _, attempt := range source.SelfBypass.FallbackAttempts {
+		destination.SelfBypass.FallbackAttempts = append(destination.SelfBypass.FallbackAttempts, &EBPFSelfBypassFallbackAttempt{
+			Candidate: attempt.Candidate, Stage: attempt.Stage, Reason: attempt.Reason, Detail: attempt.Detail,
+		})
+	}
 	for _, attachment := range source.Attachments {
 		destination.Attachments = append(destination.Attachments, &EBPFAttachmentDiagnostics{
-			InterfaceName:  attachment.InterfaceName,
-			InterfaceIndex: int32(attachment.InterfaceIndex),
-			Role:           attachment.Role,
-			Framing:        attachment.Framing,
-			Mechanism:      attachment.Mechanism,
-			IcmpEchoReply:  attachment.ICMPEchoReply,
-			Slot:           int32(attachment.Slot),
+			Selections:    marshalEBPFSelections(attachment.Selections),
+			InterfaceName: attachment.InterfaceName, InterfaceIndex: int32(attachment.InterfaceIndex),
+			Role: attachment.Role, Framing: attachment.Framing, Mechanism: attachment.Mechanism,
+			IcmpEchoReply: attachment.ICMPEchoReply, Slot: int32(attachment.Slot),
+		})
+	}
+	for _, sample := range source.CounterSamples {
+		destination.CounterSamples = append(destination.CounterSamples, &EBPFCounterSample{
+			Source: sample.Source, Available: sample.Available, ObservedAt: sample.ObservedAt.UnixMilli(),
+			Error: sample.Error, InstanceID: sample.InstanceID,
 		})
 	}
 	return destination
 }
 
+func marshalEBPFSelections(states map[string]adapter.EBPFBackendSelection) map[string]*EBPFBackendSelection {
+	result := make(map[string]*EBPFBackendSelection, len(states))
+	for name, state := range states {
+		entry := &EBPFBackendSelection{
+			Requested: state.Requested, Probed: state.Probed, Verified: state.Verified,
+			Selected: state.Selected, Stage: state.Stage, FallbackReason: state.FallbackReason,
+		}
+		for _, attempt := range state.FallbackAttempts {
+			entry.FallbackAttempts = append(entry.FallbackAttempts, &EBPFSelfBypassFallbackAttempt{
+				Candidate: attempt.Candidate, Stage: attempt.Stage, Reason: attempt.Reason, Detail: attempt.Detail,
+			})
+		}
+		result[name] = entry
+	}
+	return result
+}
+
 func marshalEBPFBypassRuleSetDiagnostics(source adapter.EBPFBypassRuleSetDiagnostics) *EBPFBypassRuleSetDiagnostics {
 	destination := &EBPFBypassRuleSetDiagnostics{
-		Consistent:            source.Consistent,
-		Pending:               source.Pending,
-		PolicyVersion:         source.PolicyVersion,
-		ExpectedPolicyVersion: source.ExpectedPolicyVersion,
-		RetryCount:            source.RetryCount,
-		BackendState:          make(map[string]*EBPFBypassRuleSetBackendState, len(source.BackendState)),
+		Consistent: source.Consistent, Pending: source.Pending, PolicyVersion: source.PolicyVersion,
+		ExpectedPolicyVersion: source.ExpectedPolicyVersion, RetryCount: source.RetryCount,
+		BackendState: make(map[string]*EBPFBypassRuleSetBackendState, len(source.BackendState)),
 	}
 	for name, state := range source.BackendState {
 		destination.BackendState[name] = &EBPFBypassRuleSetBackendState{Version: state.Version, Known: state.Known}

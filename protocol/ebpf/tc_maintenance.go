@@ -19,11 +19,11 @@ const (
 )
 
 func (i *Inbound) maintainTCAssignments(job *maintenanceJob) {
-	if !job.ready(time.Now()) {
+	if !job.Ready(time.Now()) {
 		return
 	}
 	complete, err := i.sweepTCAssignmentMaintenance()
-	job.finish(time.Now(), complete, i.tcAssignmentSweepPressure.Load(), err)
+	job.Finish(time.Now(), complete, i.tcAssignmentSweepPressure.Load(), err)
 }
 
 // startTCAssignmentJanitor owns the TC assignment side of the same bounded
@@ -70,26 +70,26 @@ func (i *Inbound) requestTCAssignmentMaintenance() {
 
 func (i *Inbound) runTCAssignmentJanitor(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(dataPlaneMaintenanceSchedule.watchdog)
+	ticker := time.NewTicker(dataPlaneMaintenanceSchedule.Watchdog)
 	defer ticker.Stop()
 	job := newMaintenanceJob(dataPlaneMaintenanceSchedule)
 	for {
 		// Leave one wake queued during a cooldown/continuation instead of
 		// waking this goroutine and resetting its timer for every UDP packet.
 		var wake <-chan struct{}
-		if job.continuation == nil {
+		if job.Channel() == nil {
 			wake = i.tcAssignmentWake
 		}
 		select {
 		case <-ctx.Done():
-			job.stop()
+			job.Stop()
 			return
 		case <-wake:
 		case <-ticker.C:
-		case <-job.continuation:
-			job.continuation = nil
+		case <-job.Channel():
+			job.Acknowledge()
 		}
-		i.maintainTCAssignments(&job)
+		i.maintainTCAssignments(job)
 	}
 }
 
@@ -143,11 +143,14 @@ func (i *Inbound) sweepTCAssignmentMaintenance() (bool, error) {
 }
 
 func updateTCAssignmentPressure(active bool, belowExitRounds uint32, usage commonEBPF.MapUsage) (bool, uint32, bool, bool) {
-	return updateMapPressure(active, belowExitRounds, usage, mapPressureHysteresis{
-		enterPercent: tcAssignmentPressureEnterPercent,
-		exitPercent:  tcAssignmentPressureExitPercent,
-		exitRounds:   tcAssignmentPressureExitRounds,
-	})
+	return updateMapPressure(
+		active,
+		belowExitRounds,
+		usage,
+		tcAssignmentPressureEnterPercent,
+		tcAssignmentPressureExitPercent,
+		tcAssignmentPressureExitRounds,
+	)
 }
 
 func (i *Inbound) recordTCAssignmentSweep(result commonEBPF.TCFlowSweepResult) {
@@ -158,10 +161,16 @@ func (i *Inbound) recordTCAssignmentSweep(result commonEBPF.TCFlowSweepResult) {
 	i.tcAssignmentSweepFailureMap.Store(result.FailureMap)
 	if result.UsageKnown {
 		i.tcAssignmentSweepEntries.Store(uint64(result.Usage.Entries))
+		if entries := uint64(result.Usage.Entries); entries > i.tcAssignmentSampledPeak.Load() {
+			i.tcAssignmentSampledPeak.Store(entries)
+		}
 		i.tcAssignmentSweepCapacity.Store(uint64(result.Usage.Capacity))
 	}
 	if result.ReturnUsageKnown {
 		i.tcReturnSweepEntries.Store(uint64(result.ReturnUsage.Entries))
+		if entries := uint64(result.ReturnUsage.Entries); entries > i.tcReturnSampledPeak.Load() {
+			i.tcReturnSampledPeak.Store(entries)
+		}
 		i.tcReturnSweepCapacity.Store(uint64(result.ReturnUsage.Capacity))
 	}
 	i.tcAssignmentSweepScanned.Add(uint64(result.Scanned))

@@ -67,7 +67,7 @@ func newHTTP3RoundTripper(
 			var quicConn *quic.Conn
 			quicConfig = qtls.ConfigWithGSO(quicConfig, conn)
 			if baseTLSConfig != nil {
-				quicConn, err = qtls.DialEarly(ctx, conn, prepareTLSConfig(baseTLSConfig, destination, []string{http3.NextProtoH3}), quicConfig)
+				quicConn, err = qtls.DialEarly(ctx, conn, prepareTLSConfig(baseTLSConfig, destination, []string{http3.NextProtoH3}), quicConfig, nil)
 			} else {
 				tlsConfig = tlsConfig.Clone()
 				tlsConfig.NextProtos = []string{http3.NextProtoH3}

@@ -26,6 +26,7 @@ import (
 type nodeOptions struct {
 	option.DialerOptions
 	Revision int
+	OnDemand bool
 	Fail     bool
 }
 type testNode struct {
@@ -194,10 +195,18 @@ func TestProviderEndpointHotUpdate(t *testing.T) {
 	changed, _ := ep.Get("p/a")
 	require.NotSame(t, old, changed)
 	require.EqualValues(t, 1, old.(*testEndpointNode).closes.Load())
+	onDemandChanged := []option.Endpoint{{Type: "test", Tag: "a", Options: &nodeOptions{Revision: 2, OnDemand: true}}}
+	p.UpdateNodes(nil, onDemandChanged)
+	replaced, _ := ep.Get("p/a")
+	require.NotSame(t, changed, replaced)
+	require.EqualValues(t, 1, changed.(*testEndpointNode).closes.Load())
+	p.UpdateNodes(nil, onDemandChanged)
+	sameReplaced, _ := ep.Get("p/a")
+	require.Same(t, replaced, sameReplaced)
 	require.NoError(t, p.Close())
-	require.EqualValues(t, 1, changed.(*testEndpointNode).closes.Load())
+	require.EqualValues(t, 1, replaced.(*testEndpointNode).closes.Load())
 	require.NoError(t, scope.Close())
-	require.EqualValues(t, 1, changed.(*testEndpointNode).closes.Load())
+	require.EqualValues(t, 1, replaced.(*testEndpointNode).closes.Load())
 }
 
 func TestProviderOrdersCrossKindDependenciesAndRejectsCycles(t *testing.T) {

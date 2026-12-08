@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/trojan"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
 	"github.com/stretchr/testify/require"
@@ -175,6 +177,119 @@ func TestProviderRemoteCacheReappliesOverridesAndFilters(t *testing.T) {
 			require.NotContains(t, captured2, "sub/alpha")
 			require.Contains(t, captured2, "sub/beta")
 			require.False(t, captured2["sub/beta"].TLS.Insecure)
+		})
+	}
+}
+
+type stubEndpoint struct {
+	endpoint.Adapter
+}
+
+func (s *stubEndpoint) Start(adapter.StartStage, *adapter.Scope) error {
+	return nil
+}
+
+func (s *stubEndpoint) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+
+func (s *stubEndpoint) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, net.ErrClosed
+}
+
+func TestProviderRemoteCacheReappliesEndpointOverride(t *testing.T) {
+	t.Parallel()
+	const subBody = `{"endpoints":[{"type":"masque-client","tag":"mq","server":"192.0.2.1","server_port":443,"on_demand":true,"tls":{"enabled":true,"server_name":"masque.example.com"}}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Etag", `"v1"`)
+		_, _ = io.WriteString(w, subBody)
+	}))
+	defer server.Close()
+
+	newEndpointEnv := func(cache adapter.CacheFile) (context.Context, map[string]*option.MASQUEClientEndpointOptions) {
+		captured := make(map[string]*option.MASQUEClientEndpointOptions)
+		outReg := outbound.NewRegistry()
+		epReg := endpoint.NewRegistry()
+		endpoint.Register[option.MASQUEClientEndpointOptions](epReg, C.TypeMASQUEClient, func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
+			optsCopy := options
+			captured[tag] = &optsCopy
+			return &stubEndpoint{Adapter: endpoint.NewAdapter(C.TypeMASQUEClient, tag, []string{"tcp", "udp"}, nil)}, nil
+		})
+		epMgr := endpoint.NewManager(epReg)
+		outMgr := outbound.NewManager(outReg, epMgr, "")
+		ctx := context.Background()
+		ctx = service.ContextWith[adapter.OutboundRegistry](ctx, outReg)
+		ctx = service.ContextWith[option.OutboundOptionsRegistry](ctx, outReg)
+		ctx = service.ContextWith[adapter.EndpointRegistry](ctx, epReg)
+		ctx = service.ContextWith[option.EndpointOptionsRegistry](ctx, epReg)
+		ctx = service.ContextWith[adapter.OutboundManager](ctx, outMgr)
+		ctx = service.ContextWith[adapter.EndpointManager](ctx, epMgr)
+		if cache != nil {
+			ctx = service.ContextWith[adapter.CacheFile](ctx, cache)
+		}
+		return ctx, captured
+	}
+
+	for _, withPath := range []bool{false, true} {
+		name := "cache_file_only"
+		if withPath {
+			name = "path_and_cache_file"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache := &subscriptionCacheStub{}
+			var cachePath string
+			if withPath {
+				cachePath = filepath.Join(t.TempDir(), "sub.json")
+			}
+
+			// First fetch: override on_demand=false and attempt override_tls (must be ignored on endpoints).
+			ctx1, captured1 := newEndpointEnv(cache)
+			p1Iface, err := NewProviderRemote(ctx1, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+				URL:              server.URL,
+				Path:             cachePath,
+				OverrideEndpoint: &option.OverrideEndpointOptions{OnDemand: common.Ptr(false)},
+				OverrideTLS:      &option.OverrideTLSOptions{Insecure: common.Ptr(true)},
+			})
+			require.NoError(t, err)
+			p1 := p1Iface.(*ProviderRemote)
+			p1.cacheFile = cache
+			p1.httpClient = server.Client()
+			require.NoError(t, p1.fetch(ctx1, true))
+			require.Contains(t, captured1, "sub/mq")
+			require.False(t, captured1["sub/mq"].OnDemand)
+			require.NotNil(t, captured1["sub/mq"].TLS)
+			require.False(t, captured1["sub/mq"].TLS.Insecure)
+
+			// Offline cache restore with omitted override preserves subscription's original on_demand=true.
+			ctx2, captured2 := newEndpointEnv(cache)
+			p2Iface, err := NewProviderRemote(ctx2, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+				URL:  server.URL,
+				Path: cachePath,
+			})
+			require.NoError(t, err)
+			p2 := p2Iface.(*ProviderRemote)
+			p2.cacheFile = cache
+			loaded, err := p2.loadCacheFile()
+			require.NoError(t, err)
+			require.True(t, loaded)
+			require.Contains(t, captured2, "sub/mq")
+			require.True(t, captured2["sub/mq"].OnDemand)
+
+			// Offline cache restore with explicit override_endpoint.on_demand=false reapplies false.
+			ctx3, captured3 := newEndpointEnv(cache)
+			p3Iface, err := NewProviderRemote(ctx3, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+				URL:              server.URL,
+				Path:             cachePath,
+				OverrideEndpoint: &option.OverrideEndpointOptions{OnDemand: common.Ptr(false)},
+			})
+			require.NoError(t, err)
+			p3 := p3Iface.(*ProviderRemote)
+			p3.cacheFile = cache
+			loaded, err = p3.loadCacheFile()
+			require.NoError(t, err)
+			require.True(t, loaded)
+			require.Contains(t, captured3, "sub/mq")
+			require.False(t, captured3["sub/mq"].OnDemand)
 		})
 	}
 }

@@ -16,11 +16,34 @@ import (
 type OOBPacketBatchReadWaiter interface {
 	N.ReadWaitable
 	WaitReadOOBPackets() (buffers []*buf.Buffer, oobs [][]byte, sources []M.Socksaddr, err error)
+	Diagnostics() OOBPacketBatchReadDiagnostics
+}
+
+// OOBPacketBatchReadDiagnostics is a lock-free snapshot of one receive
+// socket. KernelDrops is the latest SO_RXQ_OVFL value reported by Linux for
+// that socket; the other counters start when this reader is created.
+type OOBPacketBatchReadDiagnostics struct {
+	GROEnabled       bool
+	BatchSize        int
+	ReadBuffer       int
+	KernelDrops      uint64
+	ReadBatches      uint64
+	FullBatches      uint64
+	MaxBatch         uint64
+	PartialBatches   uint64
+	ReceivedMessages uint64
+	Datagrams        uint64
+	GROPackets       uint64
+	GROSegments      uint64
+	Truncated        uint64
 }
 
 // OOBPacketBatchWriter writes one ancillary-data message per packet and takes
-// ownership of every buffer, including when the write fails.
+// ownership of every buffer, including when the write fails. An empty OOB
+// slice sends ordinary datagrams. DatagramWriteDrops reports packet-local
+// losses after processing the batch; other errors remain fatal to the caller.
 type OOBPacketBatchWriter interface {
+	N.PacketBatchWriter
 	WriteOOBPacketBatch(buffers []*buf.Buffer, oobs [][]byte, destinations []M.Socksaddr) error
 }
 
@@ -29,5 +52,9 @@ func NewOOBPacketBatchReadWaiter(conn *net.UDPConn, oobSize int) (OOBPacketBatch
 }
 
 func NewOOBPacketBatchWriter(conn *net.UDPConn, ipv6 bool) (OOBPacketBatchWriter, bool) {
-	return newOOBPacketBatchWriter(conn, ipv6)
+	return newOOBPacketBatchWriter(conn, ipv6, false)
+}
+
+func NewOOBPacketBatchWriterWithOptions(conn *net.UDPConn, ipv6 bool, disableGSO bool) (OOBPacketBatchWriter, bool) {
+	return newOOBPacketBatchWriter(conn, ipv6, disableGSO)
 }

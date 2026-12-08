@@ -3,6 +3,7 @@
 package ebpf
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -12,11 +13,11 @@ import (
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/udpgso"
 	"github.com/sagernet/sing-box/common/udpio"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
@@ -64,10 +65,7 @@ func (i *Inbound) newInternalListenerInNamespace(handler internalListenerHandler
 		OOBPacketHandler:    handler,
 		DisablePacketOutput: true,
 		DisableLog:          true,
-		SocketControl: control.Append(
-			control.UDPSocketBuffer(listener.UDPSocketBufferSize()),
-			i.socketControl(ipv6Listener),
-		),
+		SocketControl:       i.socketControl(ipv6Listener),
 	})
 }
 
@@ -155,7 +153,7 @@ func (s *internalListenerSet) start(
 			}
 		}
 		if spec.network == N.NetworkUDP {
-			batchWriter, created := udpio.NewOOBPacketBatchWriter(current.UDPConn(), spec.ipv6)
+			batchWriter, created := udpio.NewOOBPacketBatchWriterWithOptions(current.UDPConn(), spec.ipv6, udpgso.Disabled(nil))
 			if created {
 				if spec.ipv6 {
 					s.udp6Batch = batchWriter
@@ -226,7 +224,41 @@ func (s *internalListenerSet) selectedPort() uint16 {
 	return s.port
 }
 
-func (s *internalListenerSet) registerTCTCPListeners(backend *commonEBPF.TCBackend) error {
+func (s *internalListenerSet) udpReadDiagnostics(prefix string) []adapter.EBPFUDPReceiveDiagnostics {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	result := make([]adapter.EBPFUDPReceiveDiagnostics, 0, 2)
+	appendListener := func(family string, current *listener.Listener) {
+		if current == nil {
+			return
+		}
+		diagnostics, loaded := current.UDPReadDiagnostics()
+		if !loaded {
+			return
+		}
+		result = append(result, adapter.EBPFUDPReceiveDiagnostics{
+			Listener:         prefix + "/" + family,
+			GROEnabled:       diagnostics.GROEnabled,
+			BatchSize:        diagnostics.BatchSize,
+			ReadBuffer:       diagnostics.ReadBuffer,
+			KernelDrops:      diagnostics.KernelDrops,
+			ReadBatches:      diagnostics.ReadBatches,
+			FullBatches:      diagnostics.FullBatches,
+			MaxBatch:         diagnostics.MaxBatch,
+			PartialBatches:   diagnostics.PartialBatches,
+			ReceivedMessages: diagnostics.ReceivedMessages,
+			Datagrams:        diagnostics.Datagrams,
+			GROPackets:       diagnostics.GROPackets,
+			GROSegments:      diagnostics.GROSegments,
+			Truncated:        diagnostics.Truncated,
+		})
+	}
+	appendListener("udp4", s.udp4)
+	appendListener("udp6", s.udp6)
+	return result
+}
+
+func (s *internalListenerSet) registerTCListeners(backend *commonEBPF.TCBackend) error {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	for _, registration := range []struct {
@@ -257,7 +289,38 @@ func (s *internalListenerSet) registerTCTCPListeners(backend *commonEBPF.TCBacke
 			return registerErr
 		}
 	}
+	for _, registration := range []struct {
+		ipv6     bool
+		listener *net.UDPConn
+	}{
+		{false, udpConn(s.udp4)},
+		{true, udpConn(s.udp6)},
+	} {
+		if registration.listener == nil {
+			continue
+		}
+		raw, err := registration.listener.SyscallConn()
+		if err != nil {
+			return err
+		}
+		var registerErr error
+		if err = raw.Control(func(fd uintptr) {
+			registerErr = backend.RegisterUDPListener(registration.ipv6, int(fd))
+		}); err != nil {
+			return err
+		}
+		if registerErr != nil {
+			return registerErr
+		}
+	}
 	return nil
+}
+
+func udpConn(current *listener.Listener) *net.UDPConn {
+	if current == nil {
+		return nil
+	}
+	return current.UDPConn()
 }
 
 func listenerTCP(current *listener.Listener) net.Listener {
@@ -278,7 +341,7 @@ func (s *internalListenerSet) writeUDP(payload, packetInfo []byte, client netip.
 		return E.New("eBPF UDP redirect listener is unavailable for ", source)
 	}
 	_, _, err := current.UDPConn().WriteMsgUDPAddrPort(payload, packetInfo, client)
-	return err
+	return udpio.DatagramWriteResult(err)
 }
 
 func (s *internalListenerSet) writeUDPBatch(
@@ -317,18 +380,21 @@ func (s *internalListenerSet) writeUDPBatch(
 			return batchWriter.WriteOOBPacketBatch(group.buffers, group.packetInfos, group.destinations)
 		}
 		defer buf.ReleaseMulti(group.buffers)
+		var drops udpio.DatagramWriteDrops
 		for index, buffer := range group.buffers {
 			if _, _, err := current.UDPConn().WriteMsgUDPAddrPort(buffer.Bytes(), group.packetInfos[index], group.destinations[index].AddrPort()); err != nil {
-				return err
+				if drops.Add(err) {
+					continue
+				}
+				return errors.Join(drops.Err(), err)
 			}
 		}
-		return nil
+		return drops.Err()
 	}
-	if err := writeGroup(&scratch.ipv4, s.udp4, s.udp4Batch); err != nil {
-		buf.ReleaseMulti(scratch.ipv6.buffers)
-		return err
-	}
-	return writeGroup(&scratch.ipv6, s.udp6, s.udp6Batch)
+	return errors.Join(
+		writeGroup(&scratch.ipv4, s.udp4, s.udp4Batch),
+		writeGroup(&scratch.ipv6, s.udp6, s.udp6Batch),
+	)
 }
 
 func (s *internalListenerSet) String() string {

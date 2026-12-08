@@ -489,3 +489,99 @@ func TestHTTP3FastOpenConcurrentCloseReleasesOnce(t *testing.T) {
 	h3Impl.access.Unlock()
 	require.Equal(t, 0, finalStreams)
 }
+
+func TestHTTP3FastOpenInheritsCallerDeadlineAndSurvivesCancel(t *testing.T) {
+	certificateServer := httptest.NewTLSServer(nil)
+	tlsConfig := certificateServer.TLS.Clone()
+	certificateServer.Close()
+	tlsConfig.NextProtos = []string{http3.NextProtoH3}
+
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { socket.Close() })
+	listener, err := quic.ListenEarly(socket, tlsConfig, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	server := &http3.Server{
+		EnableDatagrams: true,
+		Handler: stdHTTP.HandlerFunc(func(writer stdHTTP.ResponseWriter, request *stdHTTP.Request) {
+			if strings.HasSuffix(request.URL.Path, "/53/") {
+				<-request.Context().Done()
+				return
+			}
+			time.Sleep(110 * time.Millisecond)
+			writer.Header().Set("Capsule-Protocol", "?1")
+			writer.WriteHeader(stdHTTP.StatusOK)
+			writer.(stdHTTP.Flusher).Flush()
+			stream := writer.(http3.HTTPStreamer).HTTPStream()
+			for {
+				datagram, recvErr := stream.ReceiveDatagram(request.Context())
+				if recvErr != nil {
+					return
+				}
+				if sendErr := stream.SendDatagram(datagram); sendErr != nil {
+					return
+				}
+			}
+		}),
+	}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		server.ServeListener(listener)
+	}()
+	t.Cleanup(func() {
+		server.Close()
+		<-serverDone
+	})
+
+	address := M.SocksaddrFromNet(socket.LocalAddr())
+	t.Run("inherits_longer_deadline_after_cancel", func(t *testing.T) {
+		client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), N.SystemDialer,
+			option.ServerOptions{Server: address.AddrString(), ServerPort: address.Port},
+			option.OutboundTLSOptions{Enabled: true, Insecure: true}, nil,
+			ClientOptions{Version: 3, UDPFastOpen: true})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 40 * time.Millisecond
+
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 54}
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, err)
+		defer packetConn.Close()
+
+		_, err = packetConn.WriteTo([]byte("h3-early-deadline"), destination)
+		require.NoError(t, err)
+
+		buf := make([]byte, 64)
+		packetConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := packetConn.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, "h3-early-deadline", string(buf[:n]))
+	})
+
+	t.Run("inherits_shorter_deadline_on_silent_peer", func(t *testing.T) {
+		client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), N.SystemDialer,
+			option.ServerOptions{Server: address.AddrString(), ServerPort: address.Port},
+			option.OutboundTLSOptions{Enabled: true, Insecure: true}, nil,
+			ClientOptions{Version: 3, UDPFastOpen: true})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 5 * time.Second
+
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, err)
+		defer packetConn.Close()
+
+		_, _, readErr := packetConn.ReadFrom(make([]byte, 64))
+		require.ErrorIs(t, readErr, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), time.Second)
+	})
+}

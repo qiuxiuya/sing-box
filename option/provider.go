@@ -63,9 +63,10 @@ type ProviderLocalOptions struct {
 	Path        string                     `json:"path"`
 	HealthCheck ProviderHealthCheckOptions `json:"health_check,omitempty"`
 
-	OverrideDialer *OverrideDialerOptions `json:"override_dialer,omitempty"`
-	OverrideTLS    *OverrideTLSOptions    `json:"override_tls,omitempty"`
-	OverrideAnyTLS *OverrideAnyTLSOptions `json:"override_anytls,omitempty"`
+	OverrideDialer   *OverrideDialerOptions   `json:"override_dialer,omitempty"`
+	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
+	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
+	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
 }
 
 type ProviderRemoteOptions struct {
@@ -80,9 +81,10 @@ type ProviderRemoteOptions struct {
 	Include     *badoption.Regexp          `json:"include,omitempty"`
 	HealthCheck ProviderHealthCheckOptions `json:"health_check,omitempty"`
 
-	OverrideDialer *OverrideDialerOptions `json:"override_dialer,omitempty"`
-	OverrideTLS    *OverrideTLSOptions    `json:"override_tls,omitempty"`
-	OverrideAnyTLS *OverrideAnyTLSOptions `json:"override_anytls,omitempty"`
+	OverrideDialer   *OverrideDialerOptions   `json:"override_dialer,omitempty"`
+	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
+	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
+	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
 
 	// Deprecated: use http_client instead
 	DownloadDetour string `json:"download_detour,omitempty" reference:"outbound" schema:"omit"`
@@ -152,6 +154,27 @@ type ProviderHealthCheckOptions struct {
 type OverrideAnyTLSOptions struct {
 	ClientMetadata *string `json:"client_metadata,omitempty"`
 	DisableReuse   *bool   `json:"disable_reuse,omitempty"`
+}
+
+type _OverrideEndpointOptions struct {
+	OnDemand *bool `json:"on_demand,omitempty"`
+}
+
+type OverrideEndpointOptions _OverrideEndpointOptions
+
+func (o *OverrideEndpointOptions) UnmarshalJSON(content []byte) error {
+	return json.UnmarshalDisallowUnknownFields(content, (*_OverrideEndpointOptions)(o))
+}
+
+func (o OverrideEndpointOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("OverrideEndpointOptions", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_OverrideEndpointOptions]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
 }
 
 type OverrideDialerOptions struct {

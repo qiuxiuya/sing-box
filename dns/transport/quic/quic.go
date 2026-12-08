@@ -121,6 +121,7 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 				sQUIC.ConfigWithGSO(&quic.Config{
 					InitialPacketSize: 1200,
 				}, t.dialer),
+				nil,
 			)
 			if err != nil {
 				rawConn.Close()

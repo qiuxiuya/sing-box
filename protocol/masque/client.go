@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	stdTLS "crypto/tls"
 	"math"
 	"net"
 	"net/netip"
@@ -31,6 +32,7 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -41,6 +43,7 @@ var (
 	_ adapter.FlowOutboundDomainResolver  = (*ClientEndpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
+	_ adapter.OnDemandActivityHolder      = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 	_ masque.ClientHandler                = (*ClientEndpoint)(nil)
 )
@@ -55,6 +58,9 @@ type ClientEndpoint struct {
 	device               device.Device
 	mtu                  uint32
 	onDemand             bool
+	onDemandCtrl         *endpoint.OnDemandController
+	startup              *endpoint.StartupCoordinator
+	startupGraph         *endpoint.StartupGraph
 	stateAccess          sync.Mutex
 	deviceStarted        bool
 	state                atomic.Pointer[clientState]
@@ -67,10 +73,7 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
-	if err := options.TCPCongestionControl.Validate(); err != nil {
-		return nil, err
-	}
-	if err := options.H3CongestionControl.Validate([]int{options.ResolvedVersion()}, true); err != nil {
+	if err := options.Validate(); err != nil {
 		return nil, err
 	}
 	if options.H3CongestionControl != "" && http.NewHTTP3Client == nil {
@@ -83,6 +86,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.MTU == 0 {
 		options.MTU = masque.DefaultMTU
 	}
+	warpEnabled := options.Warp != nil && options.Warp.Enabled
 	version := options.ResolvedVersion()
 	http2Options := options.HTTP2Options
 	if version == 3 {
@@ -111,7 +115,44 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	headers := options.Headers.Build()
 	authority := headers.Get("Host")
 	headers.Del("Host")
-	if authority == "" {
+	tlsOptions := common.PtrValueOrDefault(options.TLS)
+	var (
+		clientCertProvider     func() (*stdTLS.Certificate, error)
+		httpTunnelMode         http.TunnelMode
+		masqueMode             masque.Mode
+		disableVersionFallback = options.DisableVersionFallback
+	)
+	if warpEnabled {
+		privateKey, keyErr := ParseWARPPrivateKey(options.Warp.PrivateKey)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		certCache := newWARPClientCertCache(privateKey, ntp.TimeFuncFromContext(ctx))
+		clientCertProvider = certCache.GetCertificate
+		tlsOptions.Enabled = true
+		if tlsOptions.ServerName == "" {
+			tlsOptions.ServerName = DefaultWARPServerName
+		}
+		if strings.TrimSpace(options.Warp.PeerPublicKey) != "" {
+			pubKeyHash, pubErr := ParseWARPPublicKeySHA256(options.Warp.PeerPublicKey)
+			if pubErr != nil {
+				return nil, pubErr
+			}
+			tlsOptions.CertificatePublicKeySHA256 = append(slices.Clone(tlsOptions.CertificatePublicKeySHA256), pubKeyHash)
+		}
+		if authority == "" {
+			authority = DefaultWARPAuthority
+		}
+		if version == 2 {
+			disableVersionFallback = true
+		}
+		httpTunnelMode = http.TunnelModeCloudflareWARP
+		if options.Version == 2 {
+			masqueMode = masque.ModeWARPHTTP2
+		} else {
+			masqueMode = masque.ModeWARPHTTP3
+		}
+	} else if authority == "" {
 		server := options.ServerOptions.Build()
 		authority = server.String()
 		if server.Port == 443 {
@@ -121,13 +162,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+	startup := endpoint.NewStartupCoordinator(tag)
+	httpClient, err := http.NewClientWithTLS(ctx, logger, endpoint.WrapUnderlayDialer(outboundDialer, startup.Node()), options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
+		ClientCertificate:      clientCertProvider,
 		Authority:              authority,
 		Username:               options.Username,
 		Password:               options.Password,
 		Headers:                headers,
 		Version:                version,
-		DisableVersionFallback: options.DisableVersionFallback,
+		DisableVersionFallback: disableVersionFallback,
+		TunnelMode:             httpTunnelMode,
 		HTTP2Options:           http2Options,
 		HTTP3Options:           options.HTTP3Options,
 		H3CongestionControl:    options.H3CongestionControl,
@@ -148,6 +192,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		innerDNSQueryOptions: innerDNSQueryOptions,
 		mtu:                  options.MTU,
 		onDemand:             options.OnDemand,
+		startup:              startup,
+		startupGraph:         endpoint.StartupGraphFromContext(ctx),
 	}
 	clientEndpoint.state.Store(&clientState{})
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
@@ -155,7 +201,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Context:         ctx,
 		Logger:          logger,
 		HTTPClient:      httpClient,
+		Mode:            masqueMode,
 		Path:            options.Path,
+		StaticAddresses: options.Address,
 		AdvertiseRoutes: options.AdvertiseRoutes,
 		Handler:         clientEndpoint,
 	})
@@ -163,6 +211,15 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		httpClient.Close()
 		return nil, err
 	}
+	clientEndpoint.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend: func() bool {
+			clientEndpoint.client.Suspend()
+			return true
+		},
+		Resume: clientEndpoint.client.Resume,
+	})
 	return clientEndpoint, nil
 }
 
@@ -179,10 +236,25 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		c.device = tunnelDevice
 		c.deviceOptions = nil
 		scope.Add(c.client.Close)
+		scope.Add(c.onDemandCtrl.Close)
+		c.startup.Initialize(scope, c.logger, true, nil)
 	case adapter.StartStatePostStart:
-		c.client.Start()
+		if err := c.ensureStarted(scope.Context()); err != nil {
+			return err
+		}
+		c.startup.EnableInbound()
 	}
 	return nil
+}
+
+func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return err
+	}
+	return c.startup.EnsureStarted(ctx, c.startupGraph, func(scope *adapter.Scope) error {
+		c.client.Start()
+		return nil
+	})
 }
 
 func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration) error {
@@ -246,24 +318,44 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
-	if keep {
-		c.client.Resume()
-	} else {
-		c.client.Suspend()
-	}
+	c.onDemandCtrl.SetKeepIdleConnections(keep)
+}
+
+func (c *ClientEndpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return c.onDemandCtrl.Acquire(ctx)
+}
+
+func (c *ClientEndpoint) HoldOnDemandActivity() func() {
+	return c.onDemandCtrl.Hold()
 }
 
 func (c *ClientEndpoint) waitReady(ctx context.Context) error {
-	if !c.onDemand {
-		if !c.client.Ready() {
-			return E.New("endpoint is not ready yet")
-		}
+	if err := c.ensureStarted(ctx); err != nil {
+		return err
+	}
+	if c.client.Ready() {
+		c.startup.MarkReady()
 		return nil
 	}
-	c.client.Resume()
+	if !c.onDemand && (c.startup.EverReady() || c.client.EverReady()) {
+		return E.New("endpoint is not ready yet")
+	}
+	releaseWait, err := c.startupGraph.BeginWait(ctx, c.startup.Node())
+	if err != nil {
+		return err
+	}
+	defer releaseWait()
+	if c.onDemand {
+		c.client.Resume()
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	return c.client.WaitReady(waitCtx)
+	err = c.client.WaitReady(waitCtx)
+	if err != nil {
+		return err
+	}
+	c.startup.MarkReady()
+	return nil
 }
 
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
@@ -295,16 +387,22 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !c.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	return c.judgeFlow(c.ctx, c, c.state.Load().localAddresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !c.startup.InboundReady() {
+		return
+	}
 	c.newDNSPacket(log.ContextWithNewID(c.ctx), c, payload, source, destination, writer)
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 	if c.onDemand {
-		c.client.Resume()
+		c.onDemandCtrl.TouchPacket(!c.client.Ready())
 	}
 	if !c.client.Ready() {
 		return E.New("endpoint is not ready yet")
@@ -319,16 +417,27 @@ func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 
 func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 	if c.onDemand {
-		c.client.Resume()
+		ready := c.client.Ready()
+		if c.system || !ready {
+			c.onDemandCtrl.TouchPacket(!ready)
+		}
 	}
 	return c.client.WritePacketBuffers(packetBuffers, false)
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("MASQUE inbound is not ready yet"))
+		return
+	}
 	c.newConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("MASQUE inbound is not ready yet"))
+		return
+	}
 	c.newPacketConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 
@@ -339,6 +448,19 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	case N.NetworkUDP:
 		c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := c.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return c.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	err := c.waitReady(ctx)
 	if err != nil {
 		return nil, err
@@ -358,6 +480,19 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := c.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, destinationAddress, err := c.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return c.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
+}
+
+func (c *ClientEndpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	err := c.waitReady(ctx)
 	if err != nil {
 		return nil, netip.Addr{}, err

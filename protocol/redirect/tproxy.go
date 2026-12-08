@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -11,13 +12,16 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/redir"
+	"github.com/sagernet/sing-box/common/udpgso"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -29,19 +33,21 @@ func RegisterTProxy(registry *inbound.Registry) {
 
 type TProxy struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.Router
-	logger   log.ContextLogger
-	listener *listener.Listener
-	udpNat   *tun.UDPNat
+	ctx        context.Context
+	router     adapter.Router
+	logger     log.ContextLogger
+	listener   *listener.Listener
+	udpNat     *tun.UDPNat
+	disableGSO bool
 }
 
 func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
 	tproxy := &TProxy{
-		Adapter: inbound.NewAdapter(C.TypeTProxy, tag),
-		ctx:     ctx,
-		router:  router,
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeTProxy, tag),
+		ctx:        ctx,
+		router:     router,
+		logger:     logger,
+		disableGSO: udpgso.Disabled(options.UDPGSO),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -128,6 +134,7 @@ func (t *TProxy) preparePacketConnection(source M.Socksaddr, destination M.Socks
 		listener:    t.listener,
 		source:      source.AddrPort(),
 		destination: destination,
+		disableGSO:  t.disableGSO,
 	}
 	return true, ctx, writer, func(it error) {
 		writer.close()
@@ -139,8 +146,10 @@ type tproxyPacketWriter struct {
 	listener    *listener.Listener
 	source      netip.AddrPort
 	destination M.Socksaddr
+	disableGSO  bool
 	access      sync.Mutex
 	conn        *net.UDPConn
+	batchWriter N.PacketBatchWriter
 	closed      bool
 }
 
@@ -161,9 +170,64 @@ func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 	return common.Error(conn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
 }
 
+func (w *tproxyPacketWriter) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	if !C.IsLinux && !C.IsDarwin {
+		return nil, false
+	}
+	return &tproxyPacketBatchWriter{
+		tproxyPacketWriter: w,
+		sourceAddr:         M.SocksaddrFromNetIP(w.source),
+	}, true
+}
+
+type tproxyPacketBatchWriter struct {
+	*tproxyPacketWriter
+	sourceAddr M.Socksaddr
+}
+
+func (w *tproxyPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(buffers) == 0 || len(buffers) != len(destinations) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	var (
+		err        error
+		batchCount int
+	)
+	for index, buffer := range buffers {
+		destination := destinations[index]
+		if destination != w.destination {
+			err = E.Errors(err, w.WritePacket(buffer, destination))
+			continue
+		}
+		buffers[batchCount] = buffer
+		destinations[batchCount] = w.sourceAddr
+		batchCount++
+	}
+	if batchCount == 0 {
+		return err
+	}
+	batchWriter, batchErr := w.cachedBatchWriter()
+	if batchErr != nil {
+		buf.ReleaseMulti(buffers[:batchCount])
+		return E.Errors(err, batchErr)
+	}
+	if batchWriter == nil {
+		for index := range batchCount {
+			err = E.Errors(err, w.WritePacket(buffers[index], w.destination))
+		}
+		return err
+	}
+	return E.Errors(err, batchWriter.WritePacketBatch(buffers[:batchCount], destinations[:batchCount]))
+}
+
 func (w *tproxyPacketWriter) cachedConn() (*net.UDPConn, error) {
 	w.access.Lock()
 	defer w.access.Unlock()
+	return w.cachedConnLocked()
+}
+
+func (w *tproxyPacketWriter) cachedConnLocked() (*net.UDPConn, error) {
 	if w.closed {
 		return nil, net.ErrClosed
 	}
@@ -175,6 +239,30 @@ func (w *tproxyPacketWriter) cachedConn() (*net.UDPConn, error) {
 		w.conn = conn
 	}
 	return w.conn, nil
+}
+
+func (w *tproxyPacketWriter) packetConnForBatch(conn *net.UDPConn) net.PacketConn {
+	if w.disableGSO {
+		return bufio.NewUDPConnWithoutGSO(conn)
+	}
+	return conn
+}
+
+func (w *tproxyPacketWriter) cachedBatchWriter() (N.PacketBatchWriter, error) {
+	w.access.Lock()
+	defer w.access.Unlock()
+	if w.batchWriter != nil {
+		return w.batchWriter, nil
+	}
+	conn, err := w.cachedConnLocked()
+	if err != nil {
+		return nil, err
+	}
+	writer, created := bufio.CreatePacketBatchWriter(bufio.NewPacketConn(w.packetConnForBatch(conn)))
+	if created {
+		w.batchWriter = writer
+	}
+	return writer, nil
 }
 
 func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn, error) {

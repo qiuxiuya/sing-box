@@ -3,6 +3,7 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -35,10 +36,12 @@ type tunnelRequest struct {
 	destination         M.Socksaddr
 	originAuthorization bool
 	// fastOpen returns the tunnel once the request is sent, before the response
-	// arrives. The response is verified asynchronously under handshakeTimeout
-	// and checked on the first read.
-	fastOpen         bool
-	handshakeTimeout time.Duration
+	// arrives. The response is verified asynchronously under handshakeDeadline
+	// (if the caller context had a deadline) or handshakeTimeout (starting once
+	// the request is sent) and checked on the first read.
+	fastOpen          bool
+	handshakeDeadline time.Time
+	handshakeTimeout  time.Duration
 }
 
 func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (io.ReadWriteCloser, error) {
@@ -62,10 +65,18 @@ func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (
 }
 
 func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Conn, DatagramStream, error) {
-	if request.handshakeTimeout <= 0 {
-		request.handshakeTimeout = c.effectiveHandshakeTimeout()
+	if request.fastOpen {
+		if request.handshakeDeadline.IsZero() {
+			if deadline, ok := ctx.Deadline(); ok {
+				request.handshakeDeadline = deadline
+			}
+		}
+		if request.handshakeTimeout <= 0 {
+			request.handshakeTimeout = c.effectiveHandshakeTimeout()
+		}
 	}
-	if c.http3Available() && !c.http3ExtendedConnectUnsupported.Load() {
+	if c.http3Available() && (c.tunnelMode == TunnelModeCloudflareWARP || !c.http3ExtendedConnectUnsupported.Load()) {
+		resetGen := c.http3ResetGeneration()
 		attemptCtx, cancel := c.http3AttemptContext(ctx)
 		stream, err := c.http3.OpenTunnel(attemptCtx, request)
 		err = http3AttemptError(ctx, attemptCtx, err)
@@ -78,12 +89,32 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 			return nil, nil, err
 		}
 		if errors.Is(err, errHTTP3ExtendedConnectUnsupported) {
-			c.http3ExtendedConnectUnsupported.Store(true)
+			c.markHTTP3ExtendedConnectUnsupportedForGen(resetGen)
 		} else if errors.Is(err, ErrHTTP3Unavailable) {
-			c.markHTTP3Broken()
+			c.markHTTP3BrokenForGen(resetGen)
 		} else {
 			return nil, nil, err
 		}
+	}
+	if c.tunnelMode == TunnelModeCloudflareWARP {
+		if c.tlsDialer == nil {
+			return nil, nil, E.New("WARP HTTP/2 requires TLS")
+		}
+		session, conn, err := c.acquireHTTP2(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if session == nil {
+			if conn != nil {
+				conn.Close()
+			}
+			return nil, nil, ErrHTTP2Unsupported
+		}
+		streamConn, connectErr := c.openTunnelWARPHTTP2(ctx, session, request)
+		if connectErr != nil {
+			return nil, nil, connectErr
+		}
+		return streamConn, nil, nil
 	}
 	if !extendedConnectAvailable && c.tlsDialer != nil && c.disableVersionFallback {
 		return nil, nil, errExtendedConnectUnavailable
@@ -117,14 +148,7 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 }
 
 func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, DatagramStream, error) {
-	timeout := request.handshakeTimeout
-	if timeout <= 0 {
-		timeout = c.effectiveHandshakeTimeout()
-	}
-	handshakeDeadline := time.Now().Add(timeout)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request, handshakeDeadline)
+	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request)
 	if err != nil {
 		conn.Close()
 		if ctx.Err() != nil {
@@ -135,7 +159,7 @@ func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, req
 	return tunnelConn, nil, nil
 }
 
-func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest, handshakeDeadline time.Time) (net.Conn, error) {
+func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 	})
@@ -157,7 +181,11 @@ func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tun
 		if !stop() {
 			return nil, ctx.Err()
 		}
-		remaining := time.Until(handshakeDeadline)
+		fallback := request.handshakeTimeout
+		if fallback <= 0 {
+			fallback = c.effectiveHandshakeTimeout()
+		}
+		remaining := fastOpenRemaining(ctx, request.handshakeDeadline, fallback)
 		if remaining <= 0 {
 			return nil, context.DeadlineExceeded
 		}
@@ -303,7 +331,7 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, req
 		err        error
 	)
 	if request.fastOpen {
-		streamConn, err = c.roundTripHTTP2FastOpen(ctx, session, httpRequest, request.destination, request.handshakeTimeout)
+		streamConn, err = c.roundTripHTTP2FastOpen(ctx, session, httpRequest, request.destination, request.handshakeDeadline, request.handshakeTimeout)
 	} else {
 		streamConn, err = c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
 	}
@@ -311,6 +339,54 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, req
 		return nil, err
 	}
 	return streamConn, nil
+}
+
+func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2Session, request tunnelRequest) (net.Conn, error) {
+	authority := authorityWithDefaultPort(c.authority(), "443")
+	headers := buildRequestHeader(c.headers, "", false)
+	headers.Del(":protocol")
+	headers.Del("Capsule-Protocol")
+	headers.Set("cf-connect-proto", request.protocol)
+	headers.Set("pq-enabled", "false")
+	httpRequest := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: authority},
+		Host:   authority,
+		Header: headers,
+	}
+	streamConn, err := c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
+	if err != nil {
+		return nil, wrapWARPAuthError(err)
+	}
+	return streamConn, nil
+}
+
+func authorityWithDefaultPort(authority string, defaultPort string) string {
+	if authority == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(authority); err == nil {
+		return authority
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(authority, "]"), "[")
+	return net.JoinHostPort(host, defaultPort)
+}
+
+const warpAccessDeniedMessage = "WARP authentication rejected (tls: access denied): check that warp.private_key is enrolled for this Consumer/Zero Trust registration and tls.server_name matches"
+
+var errWARPAuthRejected = E.New(warpAccessDeniedMessage)
+
+func wrapWARPAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if alertErr, ok := errors.AsType[stdTLS.AlertError](err); ok && alertErr == 49 {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "remote error" && opErr.Err != nil && strings.Contains(opErr.Err.Error(), "tls: access denied") {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	return err
 }
 
 func (c *Client) authority() string {

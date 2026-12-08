@@ -19,7 +19,10 @@ import (
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-var errMissingServerName = E.New("missing server_name/certificate_server_name or insecure=true")
+var (
+	errMissingServerName         = E.New("missing server_name/certificate_server_name or insecure=true")
+	errRealityVerificationFailed = E.New("reality verification failed")
+)
 
 func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) (string, tlsspoof.Method, error) {
 	spoof, method, err := tlsspoof.ParseOptions(options.Spoof, options.SpoofMethod)
@@ -74,6 +77,7 @@ type ClientOptions struct {
 	KTLSCompatible       bool
 	DomainResolver       *option.DomainResolveOptions
 	DirectResolver       bool
+	ClientCertificate    func() (*tls.Certificate, error)
 }
 
 func NewClientWithOptions(options ClientOptions) (Config, error) {
@@ -91,18 +95,27 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	switch options.Options.Engine {
 	case "", C.TLSEngineGo:
 	case C.TLSEngineApple:
+		if options.ClientCertificate != nil {
+			return nil, E.New("dynamic client certificate is unsupported with apple TLS engine")
+		}
 		return newAppleClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	case C.TLSEngineWindows:
+		if options.ClientCertificate != nil {
+			return nil, E.New("dynamic client certificate is unsupported with windows TLS engine")
+		}
 		return newWindowsClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	default:
 		return nil, E.New("unknown tls engine: ", options.Options.Engine)
 	}
 	if options.Options.Reality != nil && options.Options.Reality.Enabled {
+		if options.ClientCertificate != nil {
+			return nil, E.New("dynamic client certificate is unsupported with reality")
+		}
 		return newRealityClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	} else if options.Options.UTLS != nil && options.Options.UTLS.Enabled {
-		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
+		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver, options.ClientCertificate)
 	}
-	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
+	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver, options.ClientCertificate)
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
@@ -173,7 +186,9 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 	}
 	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
 	if err != nil {
-		conn.Close()
+		if !errors.Is(err, errRealityVerificationFailed) {
+			conn.Close()
+		}
 		return nil, err
 	}
 	return tlsConn, nil

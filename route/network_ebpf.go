@@ -7,8 +7,17 @@ import (
 	"sync/atomic"
 
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
+	"github.com/sagernet/sing-box/common/dialer"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+func (r *NetworkManager) EBPFSelfBypassRegistry() dialer.EBPFSelfBypassRegistry {
+	tracker := r.ebpfSelfBypass.tracker.Load()
+	if tracker == nil {
+		return nil
+	}
+	return tracker
+}
 
 type ebpfSelfBypassState struct {
 	// access serializes the hand-over between the inbound claiming the

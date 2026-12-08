@@ -24,6 +24,12 @@ type ProviderUpdater interface {
 	Update() error
 }
 
+type LocalFileProvider interface {
+	WatchPath() string
+	ReloadFile()
+	ReloadFileIfChanged()
+}
+
 type ProviderSubscriptionInfo interface {
 	SubscriptionInfo() SubscriptionInfo
 }

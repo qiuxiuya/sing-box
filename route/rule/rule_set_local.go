@@ -2,17 +2,18 @@ package rule
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/sagernet/fswatch"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/service/filemanager"
@@ -22,7 +23,9 @@ var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
 	abstractRuleSet
-	watcher *fswatch.Watcher
+	reloadAccess sync.Mutex
+	lastHash     [32]byte
+	hasHash      bool
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
@@ -50,51 +53,84 @@ func NewLocalRuleSet(ctx context.Context, logger logger.ContextLogger, tag strin
 			return nil, err
 		}
 		ruleSet.path = path
-		err = ruleSet.reloadFile(path)
+		err = ruleSet.reloadFile()
 		if err != nil {
 			return nil, err
 		}
-		watcher, err := fswatch.NewWatcher(fswatch.Options{
-			Path: []string{path},
-			Callback: func(path string) {
-				uErr := ruleSet.reloadFile(path)
-				if uErr != nil {
-					logger.ErrorContext(log.ContextWithNewID(context.Background()), E.Cause(uErr, "reload rule-set ", tag))
-				}
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		ruleSet.watcher = watcher
 	}
 	return ruleSet, nil
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
-	if s.watcher != nil {
-		err := s.watcher.Start()
-		if err != nil {
-			s.logger.Error(E.Cause(err, "watch rule-set file"))
-		}
-	}
 	return nil
 }
 
-func (s *LocalRuleSet) reloadFile(path string) error {
-	file, err := filemanager.Open(s.ctx, path)
+func (s *LocalRuleSet) updateOnce() {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	s.updateOnceLocked()
+}
+
+func (s *LocalRuleSet) updateOnceLocked() {
+	err := s.reloadFileLocked()
+	if err != nil {
+		s.logger.ErrorContext(log.ContextWithNewID(context.Background()), E.Cause(err, "reload rule-set ", s.tag))
+	} else {
+		s.Cleanup()
+	}
+}
+
+func (s *LocalRuleSet) reloadIfChanged() {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	if s.hasHash {
+		file, err := filemanager.Open(s.ctx, s.path)
+		if err != nil {
+			s.updateOnceLocked()
+			return
+		}
+		hasher := sha256.New()
+		_, copyErr := io.Copy(hasher, file)
+		info, statErr := file.Stat()
+		closeErr := file.Close()
+		if copyErr == nil && statErr == nil && closeErr == nil {
+			var sum [32]byte
+			copy(sum[:], hasher.Sum(nil))
+			if sum == s.lastHash {
+				s.setUpdatedTime(info.ModTime())
+				return
+			}
+		}
+	}
+	s.updateOnceLocked()
+}
+
+func (s *LocalRuleSet) reloadFile() error {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	return s.reloadFileLocked()
+}
+
+func (s *LocalRuleSet) reloadFileLocked() error {
+	file, err := filemanager.Open(s.ctx, s.path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	err = s.loadReader(file, s)
+	hasher := sha256.New()
+	err = s.loadReader(io.TeeReader(file, hasher), s)
 	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(hasher, file); err != nil {
 		return err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
+	copy(s.lastHash[:], hasher.Sum(nil))
+	s.hasHash = true
 	s.setUpdatedTime(info.ModTime())
 	return nil
 }
@@ -127,5 +163,5 @@ func (s *LocalRuleSet) Update(ctx context.Context) error {
 
 func (s *LocalRuleSet) Close() error {
 	s.clearContent()
-	return common.Close(common.PtrOrNil(s.watcher))
+	return nil
 }

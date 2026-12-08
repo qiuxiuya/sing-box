@@ -397,10 +397,12 @@ func TestHTTP2FastOpenSilentPeerBeforeSettingsTimesOut(t *testing.T) {
 		}
 	}()
 
-	client := newTestHTTP2FastOpenClient(t, M.SocksaddrFromNet(listener.Addr()), 120*time.Millisecond)
+	client := newTestHTTP2FastOpenClient(t, M.SocksaddrFromNet(listener.Addr()), 5*time.Second)
 	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
 	started := time.Now()
-	_, err = client.ListenPacket(t.Context(), M.SocksaddrFromNet(destination))
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+	defer cancel()
+	_, err = client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(started), 2*time.Second)
 	require.Equal(t, 0, http2SessionStreamCount(client))
@@ -571,4 +573,436 @@ func TestHTTP2FastOpenConcurrentCloseReleasesOnce(t *testing.T) {
 	require.NoError(t, packetConn.Close())
 	waitGroup.Wait()
 	require.Equal(t, 0, http2SessionStreamCount(client))
+}
+
+func TestHTTP1FastOpenInheritsCallerDeadlineAndSurvivesCancel(t *testing.T) {
+	t.Run("inherits_longer_deadline_after_cancel", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			reader := std_bufio.NewReader(conn)
+			if _, reqErr := stdHTTP.ReadRequest(reader); reqErr != nil {
+				return
+			}
+			time.Sleep(110 * time.Millisecond)
+			if _, writeErr := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n"); writeErr != nil {
+				return
+			}
+			_, _ = io.Copy(conn, reader)
+		}()
+
+		client, err := NewClient(ClientOptions{
+			Server:      M.SocksaddrFromNet(listener.Addr()),
+			Version:     1,
+			UDPFastOpen: true,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 40 * time.Millisecond
+
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, err)
+		defer packetConn.Close()
+
+		_, err = packetConn.WriteTo([]byte("early-deadline"), destination)
+		require.NoError(t, err)
+
+		buf := make([]byte, 64)
+		packetConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := packetConn.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, "early-deadline", string(buf[:n]))
+	})
+
+	t.Run("inherits_shorter_deadline_on_silent_peer", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+
+		serverDone := make(chan struct{})
+		t.Cleanup(func() { close(serverDone) })
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			serveHTTP1UpgradeCapsuleEcho(conn, "silent", nil, serverDone)
+		}()
+
+		client, err := NewClient(ClientOptions{
+			Server:      M.SocksaddrFromNet(listener.Addr()),
+			Version:     1,
+			UDPFastOpen: true,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 5 * time.Second
+
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		packetConn, err := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, err)
+		defer packetConn.Close()
+
+		_, _, readErr := packetConn.ReadFrom(make([]byte, 64))
+		require.ErrorIs(t, readErr, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), time.Second)
+	})
+}
+
+func TestHTTP2FastOpenInheritsCallerDeadlineAndSurvivesCancel(t *testing.T) {
+	if !extendedConnectAvailable {
+		t.Skip("HTTP/2 extended CONNECT is unavailable in this build")
+	}
+	tlsConfig := newTestTLSConfig(t, []string{http2.NextProtoTLS})
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	h2Server := &http2.Server{}
+	handler := stdHTTP.HandlerFunc(func(writer stdHTTP.ResponseWriter, request *stdHTTP.Request) {
+		if strings.HasSuffix(request.URL.Path, "/53/") {
+			<-request.Context().Done()
+			return
+		}
+		time.Sleep(110 * time.Millisecond)
+		writer.Header().Set("Capsule-Protocol", "?1")
+		writer.WriteHeader(stdHTTP.StatusOK)
+		flusher := writer.(stdHTTP.Flusher)
+		flusher.Flush()
+		buffer := make([]byte, 4096)
+		for {
+			n, readErr := request.Body.Read(buffer)
+			if n > 0 {
+				if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
+					return
+				}
+				flusher.Flush()
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	})
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				tlsConn := conn.(*tls.Conn)
+				if tlsConn.HandshakeContext(t.Context()) != nil {
+					return
+				}
+				h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
+					Context: t.Context(),
+					Handler: handler,
+				})
+			}()
+		}
+	}()
+
+	t.Run("inherits_longer_deadline_after_cancel", func(t *testing.T) {
+		client := newTestHTTP2FastOpenClient(t, M.SocksaddrFromNet(listener.Addr()), 40*time.Millisecond)
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 54}
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		packetConn, dialErr := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, dialErr)
+		defer packetConn.Close()
+
+		_, err = packetConn.WriteTo([]byte("h2-early-deadline"), destination)
+		require.NoError(t, err)
+
+		buf := make([]byte, 64)
+		packetConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := packetConn.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, "h2-early-deadline", string(buf[:n]))
+	})
+
+	t.Run("inherits_shorter_deadline_on_silent_peer", func(t *testing.T) {
+		client := newTestHTTP2FastOpenClient(t, M.SocksaddrFromNet(listener.Addr()), 5*time.Second)
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		packetConn, dialErr := client.ListenPacket(ctx, M.SocksaddrFromNet(destination))
+		cancel()
+		require.NoError(t, dialErr)
+		defer packetConn.Close()
+
+		_, _, readErr := packetConn.ReadFrom(make([]byte, 64))
+		require.ErrorIs(t, readErr, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), time.Second)
+		require.NoError(t, packetConn.Close())
+		require.Equal(t, 0, http2SessionStreamCount(client))
+	})
+}
+
+func TestNonFastOpenHandshakeFollowsCallerContext(t *testing.T) {
+	t.Run("http1_connect", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			reader := std_bufio.NewReader(conn)
+			if _, reqErr := stdHTTP.ReadRequest(reader); reqErr != nil {
+				return
+			}
+			time.Sleep(110 * time.Millisecond)
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		}()
+
+		client, err := NewClient(ClientOptions{
+			Server:  M.SocksaddrFromNet(listener.Addr()),
+			Version: 1,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 40 * time.Millisecond
+
+		conn, err := client.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:80"))
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+
+	t.Run("http1_open_tunnel", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			reader := std_bufio.NewReader(conn)
+			if _, reqErr := stdHTTP.ReadRequest(reader); reqErr != nil {
+				return
+			}
+			time.Sleep(110 * time.Millisecond)
+			_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n")
+		}()
+
+		client, err := NewClient(ClientOptions{
+			Server:  M.SocksaddrFromNet(listener.Addr()),
+			Version: 1,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 40 * time.Millisecond
+
+		destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+		packetConn, err := client.ListenPacket(t.Context(), M.SocksaddrFromNet(destination))
+		require.NoError(t, err)
+		require.NoError(t, packetConn.Close())
+	})
+
+	t.Run("http2_connect", func(t *testing.T) {
+		tlsConfig := newTestTLSConfig(t, []string{http2.NextProtoTLS})
+		listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+
+		h2Server := &http2.Server{}
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			tlsConn := conn.(*tls.Conn)
+			if tlsConn.HandshakeContext(t.Context()) != nil {
+				return
+			}
+			h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
+				Context: t.Context(),
+				Handler: stdHTTP.HandlerFunc(func(writer stdHTTP.ResponseWriter, request *stdHTTP.Request) {
+					time.Sleep(110 * time.Millisecond)
+					writer.WriteHeader(stdHTTP.StatusOK)
+					writer.(stdHTTP.Flusher).Flush()
+				}),
+			})
+		}()
+
+		address := M.SocksaddrFromNet(listener.Addr())
+		client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), N.SystemDialer,
+			option.ServerOptions{Server: address.AddrString(), ServerPort: address.Port},
+			option.OutboundTLSOptions{Enabled: true, Insecure: true}, nil,
+			ClientOptions{Version: 2, DisableVersionFallback: true})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		client.handshakeTimeout = 40 * time.Millisecond
+
+		conn, err := client.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:80"))
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+}
+
+type delayedTestDialer struct {
+	delay time.Duration
+}
+
+func (d *delayedTestDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	select {
+	case <-time.After(d.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return N.SystemDialer.DialContext(ctx, network, destination)
+}
+
+func (d *delayedTestDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return N.SystemDialer.ListenPacket(ctx, destination)
+}
+
+func TestHTTP1FastOpenSlowDialDoesNotConsumeHandshakeBudget(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	serverDone := make(chan struct{})
+	t.Cleanup(func() { close(serverDone) })
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		serveHTTP1UpgradeCapsuleEcho(conn, "echo", nil, serverDone)
+	}()
+
+	client, err := NewClient(ClientOptions{
+		Dialer:      &delayedTestDialer{delay: 150 * time.Millisecond},
+		Server:      M.SocksaddrFromNet(listener.Addr()),
+		Version:     1,
+		UDPFastOpen: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	client.handshakeTimeout = 80 * time.Millisecond
+
+	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+	packetConn, err := client.ListenPacket(t.Context(), M.SocksaddrFromNet(destination))
+	require.NoError(t, err)
+	defer packetConn.Close()
+
+	_, err = packetConn.WriteTo([]byte("after-slow-dial"), destination)
+	require.NoError(t, err)
+
+	buf := make([]byte, 64)
+	packetConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := packetConn.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, "after-slow-dial", string(buf[:n]))
+}
+
+func TestHTTP2FastOpenCanceledRequestDoesNotLeakReservation(t *testing.T) {
+	if !extendedConnectAvailable {
+		t.Skip("HTTP/2 extended CONNECT is unavailable in this build")
+	}
+	tlsConfig := newTestTLSConfig(t, []string{http2.NextProtoTLS})
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	var acceptAccess sync.Mutex
+	acceptCount := 0
+	h2Server := &http2.Server{MaxConcurrentStreams: 1}
+	handler := stdHTTP.HandlerFunc(func(writer stdHTTP.ResponseWriter, request *stdHTTP.Request) {
+		writer.Header().Set("Capsule-Protocol", "?1")
+		writer.WriteHeader(stdHTTP.StatusOK)
+		flusher := writer.(stdHTTP.Flusher)
+		flusher.Flush()
+		buffer := make([]byte, 4096)
+		for {
+			n, readErr := request.Body.Read(buffer)
+			if n > 0 {
+				if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
+					return
+				}
+				flusher.Flush()
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	})
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			acceptAccess.Lock()
+			acceptCount++
+			acceptAccess.Unlock()
+			go func() {
+				defer conn.Close()
+				tlsConn := conn.(*tls.Conn)
+				if tlsConn.HandshakeContext(t.Context()) != nil {
+					return
+				}
+				h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
+					Context: t.Context(),
+					Handler: handler,
+				})
+			}()
+		}
+	}()
+
+	client := newTestHTTP2FastOpenClient(t, M.SocksaddrFromNet(listener.Addr()), 2*time.Second)
+	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 53}
+
+	firstConn, err := client.ListenPacket(t.Context(), M.SocksaddrFromNet(destination))
+	require.NoError(t, err)
+	_, err = firstConn.WriteTo([]byte("first"), destination)
+	require.NoError(t, err)
+	buf := make([]byte, 64)
+	firstConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := firstConn.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, "first", string(buf[:n]))
+	require.NoError(t, firstConn.Close())
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = client.ListenPacket(canceledCtx, M.SocksaddrFromNet(destination))
+	require.ErrorIs(t, err, context.Canceled)
+
+	secondConn, err := client.ListenPacket(t.Context(), M.SocksaddrFromNet(destination))
+	require.NoError(t, err)
+	defer secondConn.Close()
+	_, err = secondConn.WriteTo([]byte("reused"), destination)
+	require.NoError(t, err)
+	secondConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = secondConn.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, "reused", string(buf[:n]))
+
+	acceptAccess.Lock()
+	totalAccepts := acceptCount
+	acceptAccess.Unlock()
+	require.Equal(t, 1, totalAccepts, "canceled fast-open request must not leak H2 stream reservation")
 }

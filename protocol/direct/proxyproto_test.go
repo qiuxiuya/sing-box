@@ -65,7 +65,7 @@ func (d *proxyProtoTestDialer) DialContext(_ context.Context, _ string, _ M.Sock
 	return d.conn, nil
 }
 
-func (d *proxyProtoTestDialer) DialParallelNetwork(_ context.Context, _ string, _ M.Socksaddr, _ []netip.Addr, _ *C.NetworkStrategy, _ []C.InterfaceType, _ []C.InterfaceType, _ time.Duration) (net.Conn, error) {
+func (d *proxyProtoTestDialer) DialParallelNetwork(_ context.Context, _ string, _ M.Socksaddr, _ []netip.Addr, _ *C.NetworkStrategy, _ time.Duration) (net.Conn, error) {
 	return d.conn, nil
 }
 
@@ -96,7 +96,7 @@ func TestDirectProxyProtocolRejectsFQDNOriginDestination(t *testing.T) {
 				case "DialParallel":
 					conn, err = o.DialParallel(ctx, N.NetworkTCP, M.ParseSocksaddr("example.com:443"), []netip.Addr{netip.MustParseAddr("198.51.100.20")})
 				case "DialParallelNetwork":
-					conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, M.ParseSocksaddr("example.com:443"), []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil, nil, nil, 0)
+					conn, err = o.DialParallelNetwork(ctx, N.NetworkTCP, M.ParseSocksaddr("example.com:443"), []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil, 0)
 				}
 				require.Error(t, err)
 				require.Nil(t, conn)
@@ -126,7 +126,7 @@ func TestDirectProxyProtocolSkipsConnectedUDP(t *testing.T) {
 		Source:      M.ParseSocksaddr("192.0.2.10:12345"),
 		Destination: M.ParseSocksaddr("198.51.100.20:53"),
 	})
-	conn, err := o.DialParallelNetwork(ctx, N.NetworkUDP, M.ParseSocksaddr("198.51.100.20:53"), []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil, nil, nil, 0)
+	conn, err := o.DialParallelNetwork(ctx, N.NetworkUDP, M.ParseSocksaddr("198.51.100.20:53"), []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil, 0)
 	require.NoError(t, err)
 	_, err = conn.Write([]byte("udp-payload"))
 	require.NoError(t, err)
