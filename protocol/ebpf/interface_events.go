@@ -25,6 +25,8 @@ type tcInterfaceMonitor struct {
 	updates                  chan struct{}
 }
 
+const tcNetworkGenerationMask uint32 = 0x7fffffff
+
 func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -64,7 +66,7 @@ func (i *Inbound) InterfaceUpdated(ctx context.Context) {
 }
 
 func tcNetworkGeneration(networkGeneration uint64) uint32 {
-	generation := uint32(networkGeneration)
+	generation := uint32(networkGeneration) & tcNetworkGenerationMask
 	if generation == 0 {
 		return 1
 	}
@@ -84,13 +86,16 @@ func (i *Inbound) ensureNetworkGeneration() uint64 {
 func (i *Inbound) advanceNetworkGeneration() uint64 {
 	i.diagnostics.access.Lock()
 	if i.networkGeneration == 0 {
-		// TC startup initializes backends at effective generation 1 when
-		// networkGeneration is still 0, so the first coordinated handover must
-		// advance from 1 to 2 to revoke startup private delivery gates.
+		// TC startup normalizes an initial 0 generation to 1, so the first
+		// coordinated handover must advance from 1 to 2 to revoke startup
+		// private delivery gates.
 		i.networkGeneration = 1
 	}
 	i.networkGeneration++
-	if uint32(i.networkGeneration) == 0 {
+	if uint32(i.networkGeneration)&tcNetworkGenerationMask == 0 {
+		// Skip values that mask to 0 in sing-ebpf's 31-bit network generation
+		// space, which would otherwise normalize to 1 and collide with the
+		// subsequent handover.
 		i.networkGeneration++
 	}
 	generation := i.networkGeneration

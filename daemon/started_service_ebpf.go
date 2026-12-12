@@ -63,6 +63,7 @@ func marshalEBPFKernelRuntime(source adapter.EBPFKernelRuntimeDiagnostics) *EBPF
 			Supported: item.Supported, Error: item.Error, OccupancyMode: item.OccupancyMode,
 			EvictionMode: item.EvictionMode, AdmissionCritical: item.AdmissionCritical,
 			AllocationMode: item.AllocationMode, OccupancyReason: item.OccupancyReason,
+			ObservationFallback: item.ObservationFallback,
 		}
 		for _, count := range item.EntryBreakdown {
 			destinationMap.EntryBreakdown = append(destinationMap.EntryBreakdown, &EBPFMapEntryCount{Kind: count.Kind, Entries: count.Entries})
@@ -73,6 +74,21 @@ func marshalEBPFKernelRuntime(source adapter.EBPFKernelRuntimeDiagnostics) *EBPF
 }
 
 func marshalEBPFDiagnostics(source adapter.EBPFRuntimeDiagnostics) *EBPFInboundDiagnostics {
+	var reclaim *EBPFCgroupReclaimDiagnostics
+	if state := source.Recovery.CgroupReclaim; state != nil {
+		reclaim = &EBPFCgroupReclaimDiagnostics{
+			Scans: state.Scans, ScannedEntries: state.ScannedEntries,
+			CandidateDuplicates: state.CandidateDuplicates, ReclaimedSockets: state.ReclaimedSockets,
+			SkippedScans: state.SkippedScans, LastSkipReason: state.LastSkipReason,
+			Failures: state.Failures, Pressure: state.Pressure, PressureActivations: state.PressureActivations,
+			NamespaceChecks: state.NamespaceChecks, SocketDumps: state.SocketDumps,
+			DumpCookies: state.DumpCookies, NamespaceTimeNS: state.NamespaceTimeNS, DumpTimeNS: state.DumpTimeNS,
+			Backend: state.Backend, FallbackReason: state.FallbackReason, ReconcileIntervalNS: state.ReconcileIntervalNS,
+			DestroyEvents: state.DestroyEvents, DestroyReclaimed: state.DestroyReclaimed,
+			DestroyLossIncidents: state.DestroyLossIncidents, DestroyQueueOverflows: state.DestroyQueueOverflows,
+			DestroyReaderFailures: state.DestroyReaderFailures,
+		}
+	}
 	udpReceive := make([]*EBPFUDPReceiveDiagnostics, 0, len(source.UDP.Receive))
 	for _, receive := range source.UDP.Receive {
 		udpReceive = append(udpReceive, &EBPFUDPReceiveDiagnostics{
@@ -168,6 +184,7 @@ func marshalEBPFDiagnostics(source adapter.EBPFRuntimeDiagnostics) *EBPFInboundD
 			},
 		},
 		Recovery: &EBPFRecoveryStatus{
+			CgroupReclaim:           reclaim,
 			CgroupRingbufDropsKnown: source.Recovery.CgroupRingbufDropsKnown,
 			CgroupDeadlineOverflows: source.Recovery.CgroupDeadlineOverflows,
 			CgroupReaderFailures:    source.Recovery.CgroupReaderFailures,

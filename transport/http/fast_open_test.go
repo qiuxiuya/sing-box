@@ -358,13 +358,10 @@ func newTestHTTP2FastOpenClient(t *testing.T, address M.Socksaddr, handshakeTime
 }
 
 func http2SessionStreamCount(client *Client) int {
-	client.http2Access.Lock()
-	defer client.http2Access.Unlock()
-	total := 0
-	for _, session := range client.http2Sessions {
-		total += session.streams
+	if client.http2 == nil {
+		return 0
 	}
-	return total
+	return client.http2.ActiveStreams()
 }
 
 func TestHTTP2FastOpenSilentPeerBeforeSettingsTimesOut(t *testing.T) {

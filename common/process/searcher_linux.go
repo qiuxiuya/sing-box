@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
-	"unicode"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -20,29 +20,42 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	pathProc = "/proc"
 
-	processPathsAllUsers = ^uint32(0)
+	processCandidatesPerUID = 32
+	processScanAllUsers     = ^uint32(0)
 )
 
 var _ Searcher = (*linuxSearcher)(nil)
 
 type linuxSearcher struct {
-	logger           log.ContextLogger
-	packageManager   tun.PackageManager
-	diagConns        [4]*socketDiagConn
-	processPathCache *processPathCache
+	logger              log.ContextLogger
+	packageManager      tun.PackageManager
+	diagConns           [4]*socketDiagConn
+	euid                uint32
+	crossUserAccess     bool
+	isAndroid           bool
+	candidateAccess     sync.Mutex
+	candidateGeneration uint64
+	candidates          map[uint32][]int
+	processPathCache    *processPathCache
 }
 
 func NewSearcher(config Config) (Searcher, error) {
 	searcher := &linuxSearcher{
-		logger:           config.Logger,
-		packageManager:   config.PackageManager,
-		processPathCache: newProcessPathCache(buildProcessPaths),
+		logger:          config.Logger,
+		packageManager:  config.PackageManager,
+		euid:            uint32(os.Geteuid()),
+		crossUserAccess: hasCrossUserProcessAccess(),
+		isAndroid:       C.IsAndroid,
+		candidates:      make(map[uint32][]int),
 	}
+	searcher.processPathCache = newProcessPathCache(searcher.buildProcessPaths)
 	for _, family := range []uint8{syscall.AF_INET, syscall.AF_INET6} {
 		for _, protocol := range []uint8{syscall.IPPROTO_TCP, syscall.IPPROTO_UDP} {
 			searcher.diagConns[socketDiagConnIndex(family, protocol)] = &socketDiagConn{
@@ -55,7 +68,20 @@ func NewSearcher(config Config) (Searcher, error) {
 	return searcher, nil
 }
 
+func hasCrossUserProcessAccess() bool {
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if unix.Capget(&header, &data[0]) != nil {
+		return false
+	}
+	return data[0].Effective&(1<<unix.CAP_SYS_PTRACE) != 0
+}
+
 func (s *linuxSearcher) ResetCache() {
+	s.candidateAccess.Lock()
+	s.candidateGeneration++
+	clear(s.candidates)
+	s.candidateAccess.Unlock()
 	s.processPathCache.reset()
 }
 
@@ -71,11 +97,7 @@ func (s *linuxSearcher) Close() error {
 	return E.Errors(errs...)
 }
 
-func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
-	return s.FindProcessInfoMode(ctx, network, source, destination, LookupFull)
-}
-
-func (s *linuxSearcher) FindProcessInfoMode(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, mode LookupMode) (*adapter.ConnectionOwner, error) {
+func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level FindLevel) (*adapter.ConnectionOwner, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -87,11 +109,14 @@ func (s *linuxSearcher) FindProcessInfoMode(ctx context.Context, network string,
 		UserId: int32(uid),
 	}
 	completeProcessInfo(processInfo, s.packageManager)
-	if mode == LookupOwner && len(processInfo.PackageNames) > 0 {
+	if level == FindLevelNone {
+		return processInfo, nil
+	}
+	if level == FindLevelOwner && (!s.isAndroid || len(processInfo.PackageNames) > 0) {
 		processInfo.ProcessPaths = filterProcessPaths(s.processPathCache.cached(inode, uid))
 		return processInfo, nil
 	}
-	processPaths, err := s.processPathCache.find(ctx, inode, uid, mode == LookupFull)
+	processPaths, err := s.findProcessPaths(ctx, inode, uid, level >= FindLevelPath)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
@@ -152,66 +177,191 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 	return dumpSocketDiag(family, protocol, source, destination)
 }
 
-func buildProcessPaths(ctx context.Context, uid uint32) (map[uint32][]string, error) {
-	files, err := os.ReadDir(pathProc)
+func (s *linuxSearcher) findProcessPaths(ctx context.Context, inode, uid uint32, required bool) ([]string, error) {
+	if !s.crossUserAccess && uid != s.euid {
+		return nil, E.New("missing CAP_SYS_PTRACE to inspect processes of uid ", uid)
+	}
+	if processPaths := s.processPathCache.cached(inode, uid); len(processPaths) > 0 {
+		return processPaths, nil
+	}
+	if required {
+		if processPaths := s.searchCandidates(ctx, inode, uid); len(processPaths) > 0 {
+			return processPaths, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return s.processPathCache.find(ctx, inode, uid, required)
+}
+
+func (s *linuxSearcher) searchCandidates(ctx context.Context, inode, uid uint32) []string {
+	s.candidateAccess.Lock()
+	generation := s.candidateGeneration
+	pids := slices.Clone(s.candidates[uid])
+	s.candidateAccess.Unlock()
+	if len(pids) == 0 {
+		return nil
+	}
+	var (
+		processPaths []string
+		matched      []int
+		stale        []int
+		buffer       = make([]byte, syscall.PathMax)
+	)
+	for _, pid := range pids {
+		if ctx.Err() != nil {
+			return nil
+		}
+		inodes, err := readProcessSocketInodes(ctx, pid, buffer)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil
+			}
+			stale = append(stale, pid)
+			continue
+		}
+		if !slices.Contains(inodes, inode) {
+			continue
+		}
+		exePath, err := readProcessExe(pid)
+		if err != nil {
+			stale = append(stale, pid)
+			continue
+		}
+		matched = append(matched, pid)
+		if !slices.Contains(processPaths, exePath) {
+			processPaths = append(processPaths, exePath)
+		}
+	}
+	if len(matched) > 0 || len(stale) > 0 {
+		s.updateCandidates(generation, uid, matched, stale)
+	}
+	return processPaths
+}
+
+func (s *linuxSearcher) updateCandidates(generation uint64, uid uint32, promoted []int, removed []int) {
+	s.candidateAccess.Lock()
+	defer s.candidateAccess.Unlock()
+	if s.candidateGeneration != generation {
+		return
+	}
+	candidates := slices.Clone(promoted)
+	for _, pid := range s.candidates[uid] {
+		if len(candidates) >= processCandidatesPerUID {
+			break
+		}
+		if !slices.Contains(promoted, pid) && !slices.Contains(removed, pid) {
+			candidates = append(candidates, pid)
+		}
+	}
+	if len(candidates) > processCandidatesPerUID {
+		candidates = candidates[:processCandidatesPerUID]
+	}
+	if len(candidates) == 0 {
+		delete(s.candidates, uid)
+	} else {
+		s.candidates[uid] = candidates
+	}
+}
+
+func (s *linuxSearcher) buildProcessPaths(ctx context.Context, scanUID uint32) (map[uint32][]string, error) {
+	s.candidateAccess.Lock()
+	generation := s.candidateGeneration
+	s.candidateAccess.Unlock()
+	names, err := readDirNames(pathProc)
 	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, syscall.PathMax)
 	processPaths := make(map[uint32][]string)
-	for _, file := range files {
+	candidatesByUID := make(map[uint32][]int)
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !file.IsDir() || !isPid(file.Name()) {
-			continue
-		}
-		info, err := file.Info()
-		if err != nil {
-			if isIgnorableProcError(err) {
-				continue
-			}
-			return nil, err
-		}
-		if uid != processPathsAllUsers && info.Sys().(*syscall.Stat_t).Uid != uid {
-			continue
-		}
-		processPath := filepath.Join(pathProc, file.Name())
-		fdPath := filepath.Join(processPath, "fd")
-		exePath, err := os.Readlink(filepath.Join(processPath, "exe"))
-		if err != nil {
-			if isIgnorableProcError(err) {
-				continue
-			}
-			return nil, err
-		}
-		exePath = strings.TrimSuffix(exePath, " (deleted)")
-		fds, err := os.ReadDir(fdPath)
+		pid, err := strconv.Atoi(name)
 		if err != nil {
 			continue
 		}
-		for _, fd := range fds {
-			if err := ctx.Err(); err != nil {
+		var stat syscall.Stat_t
+		if syscall.Stat(filepath.Join(pathProc, name), &stat) != nil {
+			continue
+		}
+		if scanUID != processScanAllUsers && stat.Uid != scanUID {
+			continue
+		}
+		if !s.crossUserAccess && stat.Uid != s.euid {
+			continue
+		}
+		inodes, err := readProcessSocketInodes(ctx, pid, buffer)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
-			n, err := syscall.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
-			if err != nil {
-				continue
-			}
-			inode, ok := parseSocketInode(buffer[:n])
-			if !ok {
-				continue
-			}
-			if !slices.Contains(processPaths[inode], exePath) {
-				processPaths[inode] = append(processPaths[inode], exePath)
+			continue
+		}
+		if len(inodes) == 0 {
+			continue
+		}
+		exePath, err := readProcessExe(pid)
+		if err != nil {
+			continue
+		}
+		if len(candidatesByUID[stat.Uid]) < processCandidatesPerUID {
+			candidatesByUID[stat.Uid] = append(candidatesByUID[stat.Uid], pid)
+		}
+		for _, inode := range inodes {
+			paths := processPaths[inode]
+			if !slices.Contains(paths, exePath) {
+				processPaths[inode] = append(paths, exePath)
 			}
 		}
+	}
+	for uid, pids := range candidatesByUID {
+		s.updateCandidates(generation, uid, pids, nil)
 	}
 	return processPaths, nil
 }
 
-func isIgnorableProcError(err error) bool {
-	return os.IsNotExist(err) || os.IsPermission(err)
+func readProcessSocketInodes(ctx context.Context, pid int, buffer []byte) ([]uint32, error) {
+	fdPath := filepath.Join(pathProc, strconv.Itoa(pid), "fd")
+	fds, err := readDirNames(fdPath)
+	if err != nil {
+		return nil, err
+	}
+	var inodes []uint32
+	for _, fd := range fds {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := syscall.Readlink(filepath.Join(fdPath, fd), buffer)
+		if err != nil {
+			continue
+		}
+		inode, ok := parseSocketInode(buffer[:n])
+		if ok {
+			inodes = append(inodes, inode)
+		}
+	}
+	return inodes, nil
+}
+
+func readProcessExe(pid int) (string, error) {
+	exePath, err := os.Readlink(filepath.Join(pathProc, strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(exePath, " (deleted)"), nil
+}
+
+func readDirNames(path string) ([]string, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.Readdirnames(-1)
 }
 
 func parseSocketInode(link []byte) (uint32, bool) {
@@ -230,10 +380,4 @@ func parseSocketInode(link []byte) (uint32, bool) {
 		}
 	}
 	return uint32(inode), true
-}
-
-func isPid(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return !unicode.IsDigit(r)
-	}) == -1
 }

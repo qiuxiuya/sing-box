@@ -256,3 +256,188 @@ func TestMASQUEOnDemandDefersSuspendDuringHandshakeAndActiveConn(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "MASQUE client must suspend automatically after last conn closes")
 	_ = masque.DefaultMTU
 }
+
+func TestMASQUEStaticSystemOnDemandEarlyDevicePacketLifecycle(t *testing.T) {
+	staticPrefix := netip.MustParsePrefix("10.80.4.5/32")
+	var handshakes atomic.Int32
+	serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
+		handshakes.Add(1)
+		capType, payload, err := readStaticTestCapsule(reader)
+		if err != nil || capType != 2 {
+			return
+		}
+		if err := writeStaticTestCapsule(conn, 1, payload); err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, reader)
+	})
+
+	ctx := service.ContextWith[adapter.NetworkManager](t.Context(), onDemandTestNetworkManager{})
+	ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+	logger := log.NewNOPFactory().Logger()
+
+	rawEP, err := NewClientEndpoint(ctx, nil, logger, "masque-static-od", option.MASQUEClientEndpointOptions{
+		ServerOptions: option.ServerOptions{
+			Server:     serverAddr.Addr().String(),
+			ServerPort: serverAddr.Port(),
+		},
+		MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+			System: true,
+		},
+		Version:                1,
+		DisableVersionFallback: true,
+		Address:                []netip.Prefix{staticPrefix},
+		OnDemand:               true,
+		HTTP2Options: option.HTTP2Options{
+			KeepAlivePeriod: badoption.Duration(time.Minute),
+		},
+	})
+	require.NoError(t, err)
+	ep := rawEP.(*ClientEndpoint)
+
+	var (
+		suspendCount atomic.Int32
+		resumeCount  atomic.Int32
+		blockMu      sync.Mutex
+		suspendEnter chan struct{}
+		suspendGate  chan struct{}
+	)
+	_ = ep.onDemandCtrl.Close()
+	ep.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        true,
+		PacketGrace:    150 * time.Millisecond,
+		ResumeOnPacket: true,
+		Suspend: func() bool {
+			blockMu.Lock()
+			enter := suspendEnter
+			gate := suspendGate
+			blockMu.Unlock()
+			if enter != nil {
+				select {
+				case enter <- struct{}{}:
+				default:
+				}
+			}
+			if gate != nil {
+				<-gate
+			}
+			ep.client.Suspend()
+			suspendCount.Add(1)
+			return true
+		},
+		Resume: func() {
+			resumeCount.Add(1)
+			ep.client.Resume()
+		},
+	})
+
+	countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	countingDev.SetPacketWriter(ep.writePacketBuffers)
+	ep.device = countingDev
+	ep.deviceOptions = nil
+	scope.Add(countingDev.Close)
+	scope.Add(ep.client.Close)
+	scope.Add(ep.onDemandCtrl.Close)
+	ep.startup.Initialize(scope, logger, true, nil)
+
+	// StartStateStart starts the static system device before PostStart.
+	require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+	require.Equal(t, int32(1), countingDev.startCount.Load())
+
+	sendRawPacket := func() {
+		pkt := buf.NewPacket()
+		_, _ = pkt.Write([]byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 80, 4, 5, 10, 80, 4, 1})
+		require.NoError(t, countingDev.packetWriter([]*buf.Buffer{pkt}))
+	}
+
+	// Raw OS packets arriving between StartStateStart and PostStart must be safely consumed without starting HTTP dials.
+	sendRawPacket()
+	sendRawPacket()
+	time.Sleep(30 * time.Millisecond)
+	require.Equal(t, int32(0), handshakes.Load(), "pre-PostStart raw packets must not initiate HTTP handshakes")
+
+	// StartStatePostStart begins the MASQUE client loop and brings up the first session.
+	require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
+	require.Eventually(t, func() bool {
+		return handshakes.Load() >= 1 && ep.client.Ready()
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(1), countingDev.startCount.Load())
+
+	// Transition to unreferenced idle policy -> confirmed physical suspend.
+	ep.SetKeepIdleConnections(false)
+	require.Eventually(t, func() bool {
+		return suspendCount.Load() == 1 && !ep.client.Ready()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Raw packet on the system TUN wakes the suspended session and keeps it alive across grace renewal.
+	hsBeforeWake := handshakes.Load()
+	resumesBeforeWake := resumeCount.Load()
+	wakeAt := time.Now()
+	sendRawPacket()
+	require.Eventually(t, func() bool {
+		return resumeCount.Load() > resumesBeforeWake && handshakes.Load() > hsBeforeWake && ep.client.Ready()
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Renew grace window once while ready, verify session stays alive past the original 150ms deadline,
+	// then let the renewed window expire and confirm physical re-suspend.
+	if rem := time.Until(wakeAt.Add(90 * time.Millisecond)); rem > 0 {
+		time.Sleep(rem)
+	}
+	sendRawPacket()
+	if rem := time.Until(wakeAt.Add(180 * time.Millisecond)); rem > 0 {
+		time.Sleep(rem)
+	}
+	require.Equal(t, int32(1), suspendCount.Load(), "active grace renewal must keep session alive past original PacketGrace deadline")
+	require.True(t, ep.client.Ready(), "session must remain ready inside renewed PacketGrace window")
+	require.Eventually(t, func() bool {
+		return suspendCount.Load() == 2 && !ep.client.Ready()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Active lease defers suspension even while raw packets arrive; releasing lease allows suspension.
+	releaseLease, err := ep.AcquireOnDemandActivity(t.Context())
+	require.NoError(t, err)
+	ep.SetKeepIdleConnections(true)
+	require.Eventually(t, func() bool {
+		return ep.client.Ready()
+	}, 5*time.Second, 10*time.Millisecond)
+	ep.SetKeepIdleConnections(false)
+	sendRawPacket()
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(2), suspendCount.Load(), "held activity lease must block suspension beyond PacketGrace")
+
+	// Block the next physical suspend in flight, inject a raw packet, then release suspend and verify resume runs.
+	enterCh := make(chan struct{}, 1)
+	gateCh := make(chan struct{})
+	blockMu.Lock()
+	suspendEnter = enterCh
+	suspendGate = gateCh
+	blockMu.Unlock()
+
+	releaseLease()
+	select {
+	case <-enterCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for physical suspend to enter after lease release")
+	}
+
+	resumesBeforeInFlight := resumeCount.Load()
+	sendRawPacket()
+
+	blockMu.Lock()
+	suspendEnter = nil
+	suspendGate = nil
+	blockMu.Unlock()
+	close(gateCh)
+
+	require.Eventually(t, func() bool {
+		return suspendCount.Load() == 3 && resumeCount.Load() > resumesBeforeInFlight && ep.client.Ready()
+	}, 5*time.Second, 10*time.Millisecond, "raw packet during in-flight suspend must trigger post-suspend resume")
+
+	// Once grace expires again, endpoint suspends cleanly.
+	require.Eventually(t, func() bool {
+		return suspendCount.Load() == 4 && !ep.client.Ready()
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(1), countingDev.startCount.Load(), "static device must never be restarted across suspend/resume cycles")
+}

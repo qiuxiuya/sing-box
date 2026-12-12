@@ -53,6 +53,42 @@ func TestMarshalEBPFSelectionMetadata(t *testing.T) {
 	}
 }
 
+func TestMarshalEBPFCgroupReclaim(t *testing.T) {
+	if got := marshalEBPFDiagnostics(adapter.EBPFRuntimeDiagnostics{}).Recovery.CgroupReclaim; got != nil {
+		t.Fatal("absent scheduler reported as measured zero reclaim activity")
+	}
+	if got := marshalEBPFDiagnostics(adapter.EBPFRuntimeDiagnostics{
+		Recovery: adapter.EBPFRecoveryStatus{CgroupReclaim: &adapter.EBPFCgroupReclaimDiagnostics{}},
+	}).Recovery.CgroupReclaim; got == nil || got.Scans != 0 || got.Pressure {
+		t.Fatal("measured zero reclaim activity was lost")
+	}
+	state := &adapter.EBPFCgroupReclaimDiagnostics{
+		Scans: 2, ScannedEntries: 10, CandidateDuplicates: 3, ReclaimedSockets: 4,
+		SkippedScans: 5, LastSkipReason: "foreign_network_namespace", Failures: 6,
+		Pressure: true, PressureActivations: 7,
+		NamespaceChecks: 100, SocketDumps: 2, DumpCookies: 10,
+		NamespaceTimeNS: 5000000, DumpTimeNS: 1000000,
+		Backend: "socket_diag", FallbackReason: "reader failed", ReconcileIntervalNS: 10000000000,
+		DestroyEvents: 20, DestroyReclaimed: 15, DestroyLossIncidents: 2,
+		DestroyQueueOverflows: 3, DestroyReaderFailures: 1,
+	}
+	got := marshalEBPFDiagnostics(adapter.EBPFRuntimeDiagnostics{
+		Recovery: adapter.EBPFRecoveryStatus{CgroupReclaim: state},
+	}).Recovery.CgroupReclaim
+	if got == nil || got.Scans != state.Scans || got.ScannedEntries != state.ScannedEntries ||
+		got.CandidateDuplicates != state.CandidateDuplicates || got.ReclaimedSockets != state.ReclaimedSockets ||
+		got.SkippedScans != state.SkippedScans || got.LastSkipReason != state.LastSkipReason ||
+		got.Failures != state.Failures || got.Pressure != state.Pressure || got.PressureActivations != state.PressureActivations ||
+		got.NamespaceChecks != state.NamespaceChecks || got.SocketDumps != state.SocketDumps || got.DumpCookies != state.DumpCookies ||
+		got.NamespaceTimeNS != state.NamespaceTimeNS || got.DumpTimeNS != state.DumpTimeNS ||
+		got.Backend != state.Backend || got.FallbackReason != state.FallbackReason || got.ReconcileIntervalNS != state.ReconcileIntervalNS ||
+		got.DestroyEvents != state.DestroyEvents || got.DestroyReclaimed != state.DestroyReclaimed ||
+		got.DestroyLossIncidents != state.DestroyLossIncidents || got.DestroyQueueOverflows != state.DestroyQueueOverflows ||
+		got.DestroyReaderFailures != state.DestroyReaderFailures {
+		t.Fatalf("protobuf conversion lost cgroup reclaim evidence: %+v", got)
+	}
+}
+
 type testEBPFInbound struct {
 	tag         string
 	diagnostics adapter.EBPFRuntimeDiagnostics
@@ -206,7 +242,7 @@ func TestGetEBPFDiagnosticsUsesSingBoxAPI(t *testing.T) {
 				Maps: []adapter.EBPFMapDiagnostics{{
 					ID: 7, Name: "sb_tcp_redirect", Category: "runtime", Type: "LRUHash", MaxEntries: 4096, Entries: 3, Pressure: "healthy", Supported: true,
 					OccupancyMode: "exact_scan", EvictionMode: "lru_safe_cache", AdmissionCritical: true,
-					AllocationMode: "dynamic", OccupancyReason: "", EntryBreakdown: []adapter.EBPFMapEntryCount{{Kind: "self_bypass", Entries: 3}},
+					AllocationMode: "dynamic", ObservationFallback: "kernel_count_unavailable", EntryBreakdown: []adapter.EBPFMapEntryCount{{Kind: "self_bypass", Entries: 3}},
 				}},
 			},
 		}},
@@ -257,7 +293,8 @@ func TestGetEBPFDiagnosticsUsesSingBoxAPI(t *testing.T) {
 		t.Fatalf("UDP receive diagnostics lost during marshalling: %+v", diagnostics.Udp.Receive)
 	}
 	mapDiagnostics := response.KernelRuntime.MapOccupancy.Maps[0]
-	if mapDiagnostics.AllocationMode != "dynamic" || len(mapDiagnostics.EntryBreakdown) != 1 || mapDiagnostics.EntryBreakdown[0].Entries != 3 {
+	if mapDiagnostics.AllocationMode != "dynamic" || mapDiagnostics.ObservationFallback != "kernel_count_unavailable" ||
+		len(mapDiagnostics.EntryBreakdown) != 1 || mapDiagnostics.EntryBreakdown[0].Entries != 3 {
 		t.Fatalf("map semantics lost during marshalling: %+v", mapDiagnostics)
 	}
 	if diagnostics.Tag != "ebpf-in" || diagnostics.ObservedAt != observedAt.UnixMilli() {

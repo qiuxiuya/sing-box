@@ -469,7 +469,7 @@ func TestStaticAddressRapidSuspendResumeDuringDial(t *testing.T) {
 		t.Fatal("canceled stream dialed before Suspend/Resume was not closed")
 	}
 	require.GreaterOrEqual(t, dialer.dialCount.Load(), int32(2), "client must redial after Suspend/Resume during dial")
-	require.Equal(t, int32(1), updateCalls.Load(), "canceled first dial must not configure device")
+	require.Equal(t, int32(1), updateCalls.Load(), "canceled first dial must not publish session configuration")
 }
 
 func TestStaticAddressRapidSuspendResumeBeforeSessionRegistration(t *testing.T) {
@@ -531,11 +531,11 @@ func TestStaticAddressRapidSuspendResumeBeforeSessionRegistration(t *testing.T) 
 	}
 	require.Equal(t, int32(2), hookCalls.Load(), "client must close interrupted first stream and open a second stream")
 	require.GreaterOrEqual(t, serverAccepted.Load(), int32(2), "server must see second dial")
-	require.Equal(t, int32(1), updateCalls.Load(), "interrupted first stream must not configure device or publish ready")
+	require.Equal(t, int32(1), updateCalls.Load(), "interrupted first stream must not publish session configuration or ready")
 }
 
 func TestRequestedStaticAddressRejectionsMismatchAndWithdrawal(t *testing.T) {
-	t.Run("failure_modes_never_configure_device_or_become_ready", func(t *testing.T) {
+	t.Run("failure_modes_never_publish_configuration_or_become_ready", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			static    []netip.Prefix

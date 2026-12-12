@@ -117,6 +117,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.NetNs != "" && !C.IsLinux {
 		return nil, E.New("`netns` is only supported on Linux")
 	}
+	if len(options.LoopbackAddress) > 0 && platformInterface != nil && platformInterface.UnderAppStore() {
+		return nil, E.New("`loopback_address` is not available in App Store builds")
+	}
 	if C.IsAndroid && options.AutoRedirectDisableMarkMode {
 		return nil, E.New("`auto_redirect_disable_mark_mode` is not supported on Android")
 	}

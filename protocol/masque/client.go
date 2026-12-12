@@ -57,12 +57,14 @@ type ClientEndpoint struct {
 	deviceOptions        *device.Options
 	device               device.Device
 	mtu                  uint32
+	hasStaticAddress     bool
 	onDemand             bool
 	onDemandCtrl         *endpoint.OnDemandController
 	startup              *endpoint.StartupCoordinator
 	startupGraph         *endpoint.StartupGraph
 	stateAccess          sync.Mutex
 	deviceStarted        bool
+	deviceStartErr       error
 	state                atomic.Pointer[clientState]
 }
 
@@ -191,12 +193,13 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
 		innerDNSQueryOptions: innerDNSQueryOptions,
 		mtu:                  options.MTU,
+		hasStaticAddress:     len(options.Address) > 0,
 		onDemand:             options.OnDemand,
 		startup:              startup,
 		startupGraph:         endpoint.StartupGraphFromContext(ctx),
 	}
 	clientEndpoint.state.Store(&clientState{})
-	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
+	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), slices.Clone(options.Address))
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
 		Context:         ctx,
 		Logger:          logger,
@@ -238,6 +241,15 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		scope.Add(c.client.Close)
 		scope.Add(c.onDemandCtrl.Close)
 		c.startup.Initialize(scope, c.logger, true, nil)
+	case adapter.StartStateStart:
+		if c.hasStaticAddress {
+			c.stateAccess.Lock()
+			err := c.startDeviceLocked()
+			c.stateAccess.Unlock()
+			if err != nil {
+				return err
+			}
+		}
 	case adapter.StartStatePostStart:
 		if err := c.ensureStarted(scope.Context()); err != nil {
 			return err
@@ -257,6 +269,25 @@ func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
 	})
 }
 
+func (c *ClientEndpoint) startDeviceLocked() error {
+	if c.deviceStarted {
+		return nil
+	}
+	if c.hasStaticAddress && c.deviceStartErr != nil {
+		return c.deviceStartErr
+	}
+	err := c.device.Start()
+	if err != nil {
+		err = E.Cause(err, "start device")
+		if c.hasStaticAddress {
+			c.deviceStartErr = err
+		}
+		return err
+	}
+	c.deviceStarted = true
+	return nil
+}
+
 func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration) error {
 	c.stateAccess.Lock()
 	defer c.stateAccess.Unlock()
@@ -267,12 +298,9 @@ func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration)
 	if err != nil {
 		return E.Cause(err, "update device configuration")
 	}
-	if !c.deviceStarted {
-		err = c.device.Start()
-		if err != nil {
-			return E.Cause(err, "start device")
-		}
-		c.deviceStarted = true
+	err = c.startDeviceLocked()
+	if err != nil {
+		return err
 	}
 	if !slices.Equal(c.state.Load().localAddresses, configuration.Address) {
 		c.logger.Info("assigned ", strings.Join(common.Map(configuration.Address, netip.Prefix.String), " "))
@@ -367,6 +395,9 @@ func (c *ClientEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	if c.hasStaticAddress && !c.state.Load().configured {
+		return netip.Addr{}, netip.Addr{}
+	}
 	return c.device.PortAddresses()
 }
 

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/http2client"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -97,10 +98,10 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 		}
 	}
 	if c.tunnelMode == TunnelModeCloudflareWARP {
-		if c.tlsDialer == nil {
+		if c.http2 == nil {
 			return nil, nil, E.New("WARP HTTP/2 requires TLS")
 		}
-		session, conn, err := c.acquireHTTP2(ctx)
+		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -116,11 +117,11 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 		}
 		return streamConn, nil, nil
 	}
-	if !extendedConnectAvailable && c.tlsDialer != nil && c.disableVersionFallback {
+	if !extendedConnectAvailable && c.http2 != nil && c.disableVersionFallback {
 		return nil, nil, errExtendedConnectUnavailable
 	}
-	if extendedConnectAvailable && c.tlsDialer != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
-		session, conn, err := c.acquireHTTP2(ctx)
+	if extendedConnectAvailable && c.http2 != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
+		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -314,7 +315,7 @@ func (c *http1EarlyConn) NeedAdditionalReadDeadline() bool {
 	return true
 }
 
-func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, request tunnelRequest) (net.Conn, error) {
+func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Session, request tunnelRequest) (net.Conn, error) {
 	requestURL := *request.url
 	requestURL.Scheme = "https"
 	requestURL.Host = c.authority()
@@ -327,13 +328,13 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, req
 	httpRequest.Header.Set(":protocol", request.protocol)
 	httpRequest.Header.Set("Capsule-Protocol", "?1")
 	var (
-		streamConn *clientStreamConn
+		streamConn *http2client.StreamConn
 		err        error
 	)
 	if request.fastOpen {
-		streamConn, err = c.roundTripHTTP2FastOpen(ctx, session, httpRequest, request.destination, request.handshakeDeadline, request.handshakeTimeout)
+		streamConn, err = c.roundTripHTTP2FastOpen(ctx, session, httpRequest, request.handshakeDeadline, request.handshakeTimeout)
 	} else {
-		streamConn, err = c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
+		streamConn, err = roundTripHTTP2(ctx, session, httpRequest)
 	}
 	if err != nil {
 		return nil, err
@@ -341,7 +342,7 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, req
 	return streamConn, nil
 }
 
-func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2Session, request tunnelRequest) (net.Conn, error) {
+func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2client.Session, request tunnelRequest) (net.Conn, error) {
 	authority := authorityWithDefaultPort(c.authority(), "443")
 	headers := buildRequestHeader(c.headers, "", false)
 	headers.Del(":protocol")
@@ -354,11 +355,11 @@ func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2Session,
 		Host:   authority,
 		Header: headers,
 	}
-	streamConn, err := c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
+	streamConn, err := roundTripHTTP2(ctx, session, httpRequest)
 	if err != nil {
 		return nil, wrapWARPAuthError(err)
 	}
-	return streamConn, nil
+	return newClientTunnelConn(streamConn, request.destination), nil
 }
 
 func authorityWithDefaultPort(authority string, defaultPort string) string {

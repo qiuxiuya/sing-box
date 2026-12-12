@@ -101,6 +101,18 @@ func (d EBPFDiagnostics) WriteText(w io.Writer) error {
 			"Cgroup UDP recovery: kernel_ringbuf_drops=%d userspace_queue_overflows=%d",
 			d.Recovery.CgroupRingbufDrops, d.Recovery.CgroupQueueOverflows,
 		))
+		if reclaim := d.Recovery.CgroupReclaim; reclaim != nil {
+			lines = append(lines, fmt.Sprintf(
+				"Cgroup UDP maintenance: backend=%s reconcile_interval=%s namespace_checks=%d socket_dumps=%d dump_cookies=%d namespace_time=%s dump_time=%s",
+				reclaim.Backend, time.Duration(reclaim.ReconcileIntervalNS), reclaim.NamespaceChecks,
+				reclaim.SocketDumps, reclaim.DumpCookies, time.Duration(reclaim.NamespaceTimeNS), time.Duration(reclaim.DumpTimeNS),
+			))
+			lines = append(lines, fmt.Sprintf(
+				"Cgroup UDP reclaim: scans=%d scanned_entries=%d candidate_duplicates=%d reclaimed_sockets=%d skipped_scans=%d last_skip_reason=%s failures=%d pressure=%t pressure_activations=%d",
+				reclaim.Scans, reclaim.ScannedEntries, reclaim.CandidateDuplicates, reclaim.ReclaimedSockets,
+				reclaim.SkippedScans, reclaim.LastSkipReason, reclaim.Failures, reclaim.Pressure, reclaim.PressureActivations,
+			))
+		}
 	}
 	lines = append(lines, fmt.Sprintf(
 		"UDP reply sockets: count=%d peak=%d evicted=%d capacity_rejected=%d",

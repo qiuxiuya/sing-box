@@ -126,7 +126,7 @@ func TestHTTP3TunnelFailureFallback(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { client.Close() })
 			tcp := &fallbackTestDialer{}
-			client.tlsDialer = nil
+			client.http2 = nil
 			client.http1Dialer = tcp
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -357,7 +357,7 @@ func TestHTTP3FastOpenHandshakeTimeoutAndStreamIsolation(t *testing.T) {
 	// Keep fallback enabled with a probe dialer to verify already fast-opened
 	// tunnels never replay early UDP packets onto TCP fallback.
 	tcpFallback := &fallbackTestDialer{}
-	client.tlsDialer = nil
+	client.http2 = nil
 	client.http1Dialer = tcpFallback
 
 	healthyDest := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 54}

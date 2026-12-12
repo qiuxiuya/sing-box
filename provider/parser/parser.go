@@ -17,14 +17,14 @@ var subscriptionParsers = []func(ctx context.Context, content string) ([]option.
 	ParseRawSubscription,
 }
 
-func ParseSubscription(ctx context.Context, content string, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, overrideAnyTLSOptions *option.OverrideAnyTLSOptions, providerTag string) ([]option.Outbound, []option.Endpoint, error) {
+func ParseSubscription(ctx context.Context, content string, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, overrideAnyTLSOptions *option.OverrideAnyTLSOptions, overrideEndpointOptions *option.OverrideEndpointOptions, providerTag string) ([]option.Outbound, []option.Endpoint, error) {
 	var pErr error
 	for _, parser := range subscriptionParsers {
 		outbounds, endpoints, err := parser(ctx, content)
 		if len(outbounds) > 0 || len(endpoints) > 0 {
 			tags := providerTags(outbounds, endpoints)
 			return overrideOutbounds(outbounds, overrideDialerOptions, overrideTLSOptions, overrideAnyTLSOptions, tags, providerTag),
-				overrideEndpoints(endpoints, overrideDialerOptions, tags, providerTag),
+				overrideEndpoints(endpoints, overrideDialerOptions, overrideEndpointOptions, tags, providerTag),
 				nil
 		}
 		pErr = E.Errors(pErr, err)
@@ -112,27 +112,85 @@ func overrideOutbounds(outbounds []option.Outbound, overrideDialerOptions *optio
 			options := outbound.Options.(*option.SnellOutboundOptions)
 			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
 			outbound.Options = options
+		case C.TypeNaive:
+			options := outbound.Options.(*option.NaiveOutboundOptions)
+			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
+			options.OutboundTLSOptionsContainer.TLS = overrideTLSOption(options.OutboundTLSOptionsContainer.TLS, overrideTLSOptions)
+			outbound.Options = options
 		}
 		parsedOutbounds = append(parsedOutbounds, outbound)
 	}
 	return parsedOutbounds
 }
 
-func overrideEndpoints(endpoints []option.Endpoint, overrideDialerOptions *option.OverrideDialerOptions, tags []string, providerTag string) []option.Endpoint {
+func isProviderTag(detour string, tags []string, providerTag string) bool {
+	if common.Any(tags, func(tag string) bool {
+		return detour == tag
+	}) {
+		return true
+	}
+	if providerTag != "" && common.Any(tags, func(tag string) bool {
+		return detour == providerTag+"/"+tag
+	}) {
+		return true
+	}
+	return false
+}
+
+func overrideEndpoints(endpoints []option.Endpoint, overrideDialerOptions *option.OverrideDialerOptions, overrideEndpointOptions *option.OverrideEndpointOptions, tags []string, providerTag string) []option.Endpoint {
 	if len(endpoints) == 0 {
 		return nil
 	}
-	var parsedEndpoints []option.Endpoint
+	parsedEndpoints := make([]option.Endpoint, 0, len(endpoints))
 	for _, ep := range endpoints {
-		switch ep.Type {
-		case C.TypeWireGuard:
-			options := ep.Options.(*option.WireGuardEndpointOptions)
-			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
-			ep.Options = options
-		case C.TypeTailscale:
-			options := ep.Options.(*option.TailscaleEndpointOptions)
-			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
-			ep.Options = options
+		var (
+			dialerOptions          *option.DialerOptions
+			onDemand               *bool
+			preserveExternalDetour bool
+		)
+		switch options := ep.Options.(type) {
+		case *option.WireGuardEndpointOptions:
+			if options != nil {
+				dialerOptions = &options.DialerOptions
+				onDemand = &options.OnDemand
+			}
+		case *option.TailscaleEndpointOptions:
+			if options != nil {
+				dialerOptions = &options.DialerOptions
+				onDemand = &options.OnDemand
+			}
+		case *option.MASQUEClientEndpointOptions:
+			if options != nil {
+				dialerOptions = &options.DialerOptions
+				onDemand = &options.OnDemand
+				preserveExternalDetour = true
+			}
+		case *option.OpenVPNClientEndpointOptions:
+			if options != nil {
+				dialerOptions = &options.DialerOptions
+				onDemand = &options.OnDemand
+				preserveExternalDetour = true
+			}
+		case *option.OpenConnectEndpointOptions:
+			if options != nil {
+				dialerOptions = &options.DialerOptions
+				onDemand = &options.OnDemand
+				preserveExternalDetour = true
+			}
+		}
+		if dialerOptions != nil {
+			var externalDetour string
+			if preserveExternalDetour && dialerOptions.Detour != "" && !isProviderTag(dialerOptions.Detour, tags, providerTag) {
+				externalDetour = dialerOptions.Detour
+				dialerOptions.Detour = ""
+			}
+			*dialerOptions = overrideDialerOption(*dialerOptions, overrideDialerOptions, tags, providerTag)
+			if externalDetour != "" {
+				dialerOptions.Detour = externalDetour
+			}
+		}
+		if onDemand != nil && overrideEndpointOptions != nil && overrideEndpointOptions.OnDemand != nil {
+			*onDemand = *overrideEndpointOptions.OnDemand
 		}
 		parsedEndpoints = append(parsedEndpoints, ep)
 	}
@@ -189,10 +247,15 @@ func overrideDialerOption(options option.DialerOptions, overrideDialerOptions *o
 	if overrideDialerOptions.TCPKeepAliveInterval != nil {
 		options.TCPKeepAliveInterval = *overrideDialerOptions.TCPKeepAliveInterval
 	}
+	if overrideDialerOptions.UDPGSO != nil {
+		options.UDPGSO = overrideDialerOptions.UDPGSO
+	}
 	if overrideDialerOptions.UDPFragment != nil {
 		options.UDPFragment = overrideDialerOptions.UDPFragment
 	}
-	options.DomainResolver = overrideDialerOptions.DomainResolver
+	if overrideDialerOptions.DomainResolver != nil {
+		options.DomainResolver = overrideDialerOptions.DomainResolver
+	}
 	if overrideDialerOptions.NetworkStrategy != nil {
 		options.NetworkStrategy = overrideDialerOptions.NetworkStrategy
 	}
@@ -223,12 +286,12 @@ func overrideTLSOption(options *option.OutboundTLSOptions, overrideTLSOptions *o
 	if options == nil {
 		return options
 	}
-	var defaultOptions option.OutboundTLSOptions
+	var defaultOptions option.OverrideTLSOptions
 	if overrideTLSOptions == nil || reflect.DeepEqual(*overrideTLSOptions, defaultOptions) {
 		return options
 	}
 	if overrideTLSOptions.Enabled != nil && !*overrideTLSOptions.Enabled {
-		return &defaultOptions
+		return &option.OutboundTLSOptions{}
 	}
 	// if override.OverrideTLSOptions.Enabled != nil {
 	// options.Enabled = *override.OverrideTLSOptions.Enabled
@@ -244,6 +307,9 @@ func overrideTLSOption(options *option.OutboundTLSOptions, overrideTLSOptions *o
 	}
 	if overrideTLSOptions.Insecure != nil {
 		options.Insecure = *overrideTLSOptions.Insecure
+	}
+	if overrideTLSOptions.CertificatePinSHA256 != nil {
+		options.CertificatePinSHA256 = *overrideTLSOptions.CertificatePinSHA256
 	}
 	if overrideTLSOptions.KernelTx != nil {
 		options.KernelTx = *overrideTLSOptions.KernelTx
