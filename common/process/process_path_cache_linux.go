@@ -21,11 +21,13 @@ const (
 type processPathSnapshot struct {
 	paths   map[uint32]string
 	expires time.Time
+	seq     uint64
 }
 
 type processPathKey struct{ inode, uid uint32 }
 
 type processPathScan struct {
+	seq      uint64
 	done     chan struct{}
 	snapshot processPathSnapshot
 	err      error
@@ -42,9 +44,11 @@ type processPathCache struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	generation uint64
+	scanSeq    uint64
 	closed     bool
 	now        func() time.Time
 	build      func(context.Context, uint32) (map[uint32]string, error)
+	onJoinScan func(scope uint32)
 }
 
 func newProcessPathCache(build func(context.Context, uint32) (map[uint32]string, error)) *processPathCache {
@@ -114,12 +118,13 @@ func (c *processPathCache) find(ctx context.Context, inode, uid uint32, required
 		return "", processPathNotFound(inode, uid)
 	}
 	generation := c.generation
+	minSeq := c.scanSeq + 1
 	c.access.Unlock()
 	complete := true
 	// A socket UID can differ from the UID of its holder (privilege drops,
 	// descriptor passing). Preserve the all-process fallback.
 	for _, scope := range processPathScopes(uid) {
-		paths, scanned, err := c.scan(ctx, scope, inode, required, generation)
+		paths, scanned, err := c.scan(ctx, scope, inode, required, generation, minSeq)
 		if err != nil {
 			return "", err
 		}
@@ -142,45 +147,68 @@ func (c *processPathCache) find(ctx context.Context, inode, uid uint32, required
 	return "", processPathNotFound(inode, uid)
 }
 
-func (c *processPathCache) scan(ctx context.Context, scope, inode uint32, required bool, generation uint64) (string, bool, error) {
-	c.access.Lock()
-	if c.closed || c.generation != generation {
+func (c *processPathCache) scan(ctx context.Context, scope, inode uint32, required bool, generation, minSeq uint64) (string, bool, error) {
+	for {
+		c.access.Lock()
+		if c.closed || c.generation != generation {
+			c.access.Unlock()
+			return "", false, context.Canceled
+		}
+		if entry, ok := c.snapshots[scope]; ok && c.now().Before(entry.expires) {
+			if paths := entry.paths[inode]; len(paths) > 0 {
+				c.access.Unlock()
+				return paths, true, nil
+			}
+			if entry.seq >= minSeq {
+				c.access.Unlock()
+				return "", true, nil
+			}
+			// Logging may reuse the snapshot, but a path rule must not interpret
+			// this unsearched inode as an authoritative negative result.
+			if !required {
+				c.access.Unlock()
+				return "", false, nil
+			}
+		}
+		scan, ok := c.scans[scope]
+		if !ok {
+			c.scanSeq++
+			scan = &processPathScan{
+				seq:  c.scanSeq,
+				done: make(chan struct{}),
+			}
+			c.scans[scope] = scan
+			go c.runScan(c.ctx, scope, generation, scan)
+		} else if c.onJoinScan != nil {
+			c.onJoinScan(scope)
+		}
+		scanContext := c.ctx
 		c.access.Unlock()
-		return "", false, context.Canceled
-	}
-	if entry, ok := c.snapshots[scope]; ok && c.now().Before(entry.expires) {
-		if paths := entry.paths[inode]; len(paths) > 0 {
-			c.access.Unlock()
-			return paths, true, nil
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-scanContext.Done():
+			return "", false, scanContext.Err()
+		case <-scan.done:
+			if err := ctx.Err(); err != nil {
+				return "", false, err
+			}
+			if err := scanContext.Err(); err != nil {
+				return "", false, err
+			}
+			if scan.err != nil {
+				return "", false, scan.err
+			}
+			if paths := scan.snapshot.paths[inode]; len(paths) > 0 {
+				return paths, true, nil
+			}
+			if scan.seq >= minSeq {
+				return "", true, nil
+			}
+			if !required {
+				return "", false, nil
+			}
 		}
-		// Logging may reuse the snapshot, but a path rule must not interpret
-		// this unsearched inode as an authoritative negative result.
-		if !required {
-			c.access.Unlock()
-			return "", false, nil
-		}
-	}
-	scan, ok := c.scans[scope]
-	if !ok {
-		scan = &processPathScan{done: make(chan struct{})}
-		c.scans[scope] = scan
-		go c.runScan(c.ctx, scope, generation, scan)
-	}
-	scanContext := c.ctx
-	c.access.Unlock()
-	select {
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	case <-scanContext.Done():
-		return "", false, scanContext.Err()
-	case <-scan.done:
-		if err := ctx.Err(); err != nil {
-			return "", false, err
-		}
-		if err := scanContext.Err(); err != nil {
-			return "", false, err
-		}
-		return scan.snapshot.paths[inode], true, scan.err
 	}
 }
 
@@ -188,18 +216,26 @@ func (c *processPathCache) runScan(ctx context.Context, scope uint32, generation
 	paths, err := c.build(ctx, scope)
 	c.access.Lock()
 	defer c.access.Unlock()
-	scan.snapshot = processPathSnapshot{paths, c.now().Add(processPathLifetime)}
+	scan.snapshot = processPathSnapshot{
+		paths:   paths,
+		expires: c.now().Add(processPathLifetime),
+		seq:     scan.seq,
+	}
 	scan.err = err
 	if !c.closed && generation == c.generation {
-		delete(c.scans, scope)
+		if c.scans[scope] == scan {
+			delete(c.scans, scope)
+		}
 		if err == nil {
-			if len(c.snapshots) >= processPathCapacity {
-				for key := range c.snapshots {
-					delete(c.snapshots, key)
-					break
+			if existing, ok := c.snapshots[scope]; !ok || scan.seq >= existing.seq {
+				if !ok && len(c.snapshots) >= processPathCapacity {
+					for key := range c.snapshots {
+						delete(c.snapshots, key)
+						break
+					}
 				}
+				c.snapshots[scope] = scan.snapshot
 			}
-			c.snapshots[scope] = scan.snapshot
 		}
 	}
 	close(scan.done)

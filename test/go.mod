@@ -5,15 +5,15 @@ go 1.26.0
 require github.com/sagernet/sing-box v0.0.0
 
 replace (
-	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.4.0.20261207074328-7810a9a74201
+	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.4.0.20261211072332-a7752d594999
 	github.com/anytls/sing-anytls => github.com/reF1nd/sing-anytls-old v0.0.14-0.20261009171641-358fdab236d2
 	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f
 	// Keep the stable sing implementation for sing-ebpf and all consumers.
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206174525-8efcaf2d7aee
 	github.com/sagernet/sing-box => ../
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261206174544-feed0bbc0b90
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261211072346-3479572e33a3
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206174618-a9a1e227b37b
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261211072345-dd6cfb405854
 )
 
 require (
@@ -24,11 +24,11 @@ require (
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.16
 	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
 	github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-494cce526aab
-	github.com/sagernet/sing-quic v0.7.2-0.20261204043913-9b628e33ef1b
+	github.com/sagernet/sing-quic v0.7.2-0.20261207120018-a512d1004402
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20260929204512-65740e0f0e3e
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6
 	github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496
-	github.com/sagernet/sing-tun v0.9.7-0.20261206003813-5ecc80f39d21
+	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc
 	github.com/spyzhov/ajson v0.9.4
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/goleak v1.3.0
@@ -36,15 +36,9 @@ require (
 )
 
 require (
-	github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
-	github.com/mdlayher/genetlink v1.4.0 // indirect
-	github.com/mdlayher/wifi v0.9.0 // indirect
-)
-
-require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20210617225240-d185dfc1b5a1 // indirect
-	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.4 // indirect
+	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.4.0.20261208161833-5b439298d3f6 // indirect
 	github.com/Microsoft/go-winio v0.6.1 // indirect
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/ajg/form v1.5.1 // indirect
@@ -59,6 +53,7 @@ require (
 	github.com/caddyserver/certmagic v0.25.3-0.20260421143802-60d9d8b415d6 // indirect
 	github.com/caddyserver/zerossl v0.1.5 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
 	github.com/coder/websocket v1.8.14 // indirect
 	github.com/containerd/log v0.1.0 // indirect
 	github.com/coreos/go-iptables v0.7.1-0.20240112124308-65c67c9f46e6 // indirect
@@ -114,8 +109,10 @@ require (
 	github.com/libp2p/go-nat v1.0.1-0.20250821073202-01afc089f138 // indirect
 	github.com/libp2p/go-netroute v0.2.1 // indirect
 	github.com/logrusorgru/aurora v2.0.3+incompatible // indirect
+	github.com/mdlayher/genetlink v1.4.0 // indirect
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.7.0 // indirect
+	github.com/mdlayher/wifi v0.9.0 // indirect
 	github.com/metacubex/utls v1.9.0-alpha.1 // indirect
 	github.com/mholt/acmez/v3 v3.1.6 // indirect
 	github.com/miekg/dns v1.1.72 // indirect
@@ -176,7 +173,7 @@ require (
 	github.com/sagernet/sing-mux v0.3.10-0.20261130041420-bc4e03cf6f04 // indirect
 	github.com/sagernet/sing-openconnect v0.1.1-0.20261203142749-a72ef1dd4ddf // indirect
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db // indirect
-	github.com/sagernet/sing-usbip v0.0.0-20260817040617-28bd42667eca // indirect
+	github.com/sagernet/sing-usbip v0.0.0-20261207105222-acdb2783a594 // indirect
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e // indirect
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
 	github.com/sagernet/tailscale v1.102.1-sing-box-1.14-mod.5.0.20261019070639-79c1732442a9 // indirect

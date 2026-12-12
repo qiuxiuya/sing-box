@@ -123,6 +123,48 @@ func TestProcessLookupDoesNotCacheCanceledResult(t *testing.T) {
 	require.EqualValues(t, 2, s.ownerCalls.Load())
 }
 
+func TestProcessLookupDoesNotCacheResultWhenContextCanceledInFlight(t *testing.T) {
+	cases := []struct {
+		name      string
+		firstRes  *adapter.ConnectionOwner
+		firstErr  error
+		wantFirst error
+	}{
+		{
+			name:     "normal result",
+			firstRes: &adapter.ConnectionOwner{UserId: 1, UserName: "stale"},
+		},
+		{
+			name:      "not found",
+			firstErr:  process.ErrNotFound,
+			wantFirst: process.ErrNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, s, metadata := newOwnerTestRouter(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			s.lookup = func(_ context.Context, _ string, _, _ netip.AddrPort, _ process.LookupMode) (*adapter.ConnectionOwner, error) {
+				if s.ownerCalls.Load() == 1 {
+					cancel()
+					return tc.firstRes, tc.firstErr
+				}
+				return &adapter.ConnectionOwner{UserId: 42, UserName: "fresh"}, nil
+			}
+			_, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), metadata.Destination.AddrPort())
+			if tc.wantFirst != nil {
+				require.ErrorIs(t, err, tc.wantFirst)
+			} else {
+				require.NoError(t, err)
+			}
+			got, err := r.findProcessInfoCached(context.Background(), metadata.Network, metadata.Source.AddrPort(), metadata.Destination.AddrPort())
+			require.NoError(t, err)
+			require.Equal(t, "fresh", got.UserName)
+			require.EqualValues(t, 2, s.ownerCalls.Load())
+		})
+	}
+}
+
 func TestProcessCacheResetDiscardsInFlightResult(t *testing.T) {
 	r, s, metadata := newOwnerTestRouter(t)
 	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})

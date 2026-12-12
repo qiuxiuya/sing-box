@@ -98,11 +98,11 @@ func TestNetworkStateResetUsesCoordinatedInterfaceUpdate(t *testing.T) {
 	t.Cleanup(func() { _ = service.Close() })
 
 	defaultMonitor := &testDefaultInterfaceMonitor{current: &control.Interface{Name: "wlan0", Index: 8}}
-	tcRuntime := &testTCRuntime{}
 	inbound := &Inbound{
 		networkManager:   &testInterfaceNetworkManager{defaultMonitor: defaultMonitor},
 		inboundResources: inboundResources{udpNat: service},
 	}
+	tcRuntime := &testTCRuntime{}
 	inbound.setTCDataPlane(tcRuntime)
 	if initial := tcNetworkGeneration(inbound.ensureNetworkGeneration()); initial != 1 {
 		t.Fatalf("initial TC network generation = %d, want 1", initial)
@@ -137,16 +137,31 @@ func TestNetworkStateResetUsesCoordinatedInterfaceUpdate(t *testing.T) {
 	if count := service.cache.Len(); count != 0 {
 		t.Fatalf("coordinated interface update retained UDP sessions: %d", count)
 	}
-	if !slices.Equal(tcRuntime.networkGenerations, []uint32{2}) {
-		t.Fatalf("first coordinated interface update TC network generations = %v, want [2]", tcRuntime.networkGenerations)
-	}
 	if current := inbound.monitoredDefaultInterfaceName(); current != "rmnet_data0" {
 		t.Fatalf("unexpected coordinated default interface: %q", current)
+	}
+	if !slices.Equal(tcRuntime.networkGenerations, []uint32{2}) {
+		t.Fatalf("first coordinated interface update TC network generations = %v, want [2]", tcRuntime.networkGenerations)
 	}
 
 	inbound.InterfaceUpdated(context.Background())
 	if !slices.Equal(tcRuntime.networkGenerations, []uint32{2, 3}) {
 		t.Fatalf("second coordinated interface update TC network generations = %v, want [2 3]", tcRuntime.networkGenerations)
+	}
+}
+
+func TestAdvanceNetworkGenerationWraps31BitBoundary(t *testing.T) {
+	inbound := &Inbound{
+		inboundDiagnostics: inboundDiagnostics{networkGeneration: uint64(tcNetworkGenerationMask - 1)},
+	}
+	got := []uint32{
+		tcNetworkGeneration(inbound.advanceNetworkGeneration()),
+		tcNetworkGeneration(inbound.advanceNetworkGeneration()),
+		tcNetworkGeneration(inbound.advanceNetworkGeneration()),
+	}
+	want := []uint32{tcNetworkGenerationMask, 1, 2}
+	if !slices.Equal(got, want) {
+		t.Fatalf("wrapped TC network generations = %v, want %v", got, want)
 	}
 }
 

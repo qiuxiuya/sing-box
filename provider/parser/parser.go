@@ -112,6 +112,11 @@ func overrideOutbounds(outbounds []option.Outbound, overrideDialerOptions *optio
 			options := outbound.Options.(*option.SnellOutboundOptions)
 			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
 			outbound.Options = options
+		case C.TypeNaive:
+			options := outbound.Options.(*option.NaiveOutboundOptions)
+			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
+			options.OutboundTLSOptionsContainer.TLS = overrideTLSOption(options.OutboundTLSOptionsContainer.TLS, overrideTLSOptions)
+			outbound.Options = options
 		}
 		parsedOutbounds = append(parsedOutbounds, outbound)
 	}
@@ -131,6 +136,14 @@ func overrideEndpoints(endpoints []option.Endpoint, overrideDialerOptions *optio
 			ep.Options = options
 		case C.TypeTailscale:
 			options := ep.Options.(*option.TailscaleEndpointOptions)
+			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
+			ep.Options = options
+		case C.TypeOpenConnect:
+			options := ep.Options.(*option.OpenConnectEndpointOptions)
+			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
+			ep.Options = options
+		case C.TypeOpenVPNClient:
+			options := ep.Options.(*option.OpenVPNClientEndpointOptions)
 			options.DialerOptions = overrideDialerOption(options.DialerOptions, overrideDialerOptions, tags, providerTag)
 			ep.Options = options
 		}
@@ -192,7 +205,9 @@ func overrideDialerOption(options option.DialerOptions, overrideDialerOptions *o
 	if overrideDialerOptions.UDPFragment != nil {
 		options.UDPFragment = overrideDialerOptions.UDPFragment
 	}
-	options.DomainResolver = overrideDialerOptions.DomainResolver
+	if overrideDialerOptions.DomainResolver != nil {
+		options.DomainResolver = overrideDialerOptions.DomainResolver
+	}
 	if overrideDialerOptions.NetworkStrategy != nil {
 		options.NetworkStrategy = overrideDialerOptions.NetworkStrategy
 	}
@@ -223,12 +238,12 @@ func overrideTLSOption(options *option.OutboundTLSOptions, overrideTLSOptions *o
 	if options == nil {
 		return options
 	}
-	var defaultOptions option.OutboundTLSOptions
+	var defaultOptions option.OverrideTLSOptions
 	if overrideTLSOptions == nil || reflect.DeepEqual(*overrideTLSOptions, defaultOptions) {
 		return options
 	}
 	if overrideTLSOptions.Enabled != nil && !*overrideTLSOptions.Enabled {
-		return &defaultOptions
+		return &option.OutboundTLSOptions{}
 	}
 	// if override.OverrideTLSOptions.Enabled != nil {
 	// options.Enabled = *override.OverrideTLSOptions.Enabled
@@ -244,6 +259,9 @@ func overrideTLSOption(options *option.OutboundTLSOptions, overrideTLSOptions *o
 	}
 	if overrideTLSOptions.Insecure != nil {
 		options.Insecure = *overrideTLSOptions.Insecure
+	}
+	if overrideTLSOptions.CertificatePinSHA256 != nil {
+		options.CertificatePinSHA256 = *overrideTLSOptions.CertificatePinSHA256
 	}
 	if overrideTLSOptions.KernelTx != nil {
 		options.KernelTx = *overrideTLSOptions.KernelTx

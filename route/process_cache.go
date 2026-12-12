@@ -41,7 +41,7 @@ func (r *Router) findProcessInfoCachedMode(ctx context.Context, network string, 
 		return entry.result, entry.err
 	}
 	result, err := process.FindProcessInfoMode(r.processSearcher, ctx, network, source, destination, mode)
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && key.Generation == r.processCacheGeneration.Load() {
+	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && key.Generation == r.processCacheGeneration.Load() {
 		r.processCache.Add(key, processCacheEntry{result: result, err: err})
 	}
 	return result, err

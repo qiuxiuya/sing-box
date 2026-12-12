@@ -860,6 +860,7 @@ message EBPFMapDiagnostics {
   string occupancyReason = 17;
   repeated EBPFMapEntryCount entryBreakdown = 18;
   EBPFMapSemantics metadata = 19;
+  string observationFallback = 20;
 }
 
 message EBPFMapSemantics {
@@ -1029,6 +1030,32 @@ message EBPFRecoveryStatus {
   uint64 cgroupPartialSweeps = 14;
   uint64 cgroupSweepFailures = 15;
   bool cgroupRingbufDropsKnown = 16;
+  EBPFCgroupReclaimDiagnostics cgroupReclaim = 17;
+}
+
+message EBPFCgroupReclaimDiagnostics {
+  uint64 scans = 1;
+  uint64 scannedEntries = 2;
+  uint64 candidateDuplicates = 3;
+  uint64 reclaimedSockets = 4;
+  uint64 skippedScans = 5;
+  string lastSkipReason = 6;
+  uint64 failures = 7;
+  bool pressure = 8;
+  uint64 pressureActivations = 9;
+  uint64 namespaceChecks = 10;
+  uint64 socketDumps = 11;
+  uint64 dumpCookies = 12;
+  uint64 namespaceTimeNS = 13;
+  uint64 dumpTimeNS = 14;
+  string backend = 15;
+  string fallbackReason = 16;
+  int64 reconcileIntervalNS = 17;
+  uint64 destroyEvents = 18;
+  uint64 destroyReclaimed = 19;
+  uint64 destroyLossIncidents = 20;
+  uint64 destroyQueueOverflows = 21;
+  uint64 destroyReaderFailures = 22;
 }
 
 message EBPFPolicyStatus {

@@ -153,6 +153,149 @@ func TestProcessPathScanErrorIsNotNegativeCached(t *testing.T) {
 	require.Equal(t, "ok", paths)
 }
 
+func TestProcessPathConcurrentMissTriggersFreshSharedScan(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	joinedFirst := make(chan struct{}, 2)
+	var calls atomic.Int32
+	c := newProcessPathCache(func(_ context.Context, scope uint32) (map[uint32]string, error) {
+		if scope != 42 {
+			return nil, nil
+		}
+		switch calls.Add(1) {
+		case 1:
+			close(firstStarted)
+			<-releaseFirst
+			return map[uint32]string{1: "one"}, nil
+		case 2:
+			close(secondStarted)
+			<-releaseSecond
+			return map[uint32]string{1: "one", 2: "two", 3: "three"}, nil
+		default:
+			return map[uint32]string{1: "one", 2: "two", 3: "three", 4: "four"}, nil
+		}
+	})
+	defer c.close()
+
+	type findResult struct {
+		path string
+		err  error
+	}
+	firstResult := make(chan findResult, 1)
+	go func() {
+		p, err := c.find(context.Background(), 1, 42, true)
+		firstResult <- findResult{p, err}
+	}()
+	<-firstStarted
+
+	// Waiters arriving while scan #1 is in flight must not treat scan #1's miss
+	// as an authoritative negative result for sockets created after scan #1 began.
+	c.access.Lock()
+	c.onJoinScan = func(scope uint32) {
+		if scope == 42 {
+			select {
+			case joinedFirst <- struct{}{}:
+			default:
+			}
+		}
+	}
+	c.access.Unlock()
+
+	reqResult := make(chan findResult, 1)
+	go func() {
+		p, err := c.find(context.Background(), 2, 42, true)
+		reqResult <- findResult{p, err}
+	}()
+	bestEffortResult := make(chan findResult, 1)
+	go func() {
+		p, err := c.find(context.Background(), 4, 42, false)
+		bestEffortResult <- findResult{p, err}
+	}()
+
+	for range 2 {
+		select {
+		case <-joinedFirst:
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiters did not join in-flight scan")
+		}
+	}
+	c.access.Lock()
+	c.onJoinScan = nil
+	c.access.Unlock()
+
+	close(releaseFirst)
+
+	select {
+	case res := <-firstResult:
+		require.NoError(t, res.err)
+		require.Equal(t, "one", res.path)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first lookup timed out")
+	}
+
+	// Best-effort lookup sees miss from scan #1 but must not negative-cache inode 4.
+	select {
+	case res := <-bestEffortResult:
+		require.ErrorIs(t, res.err, ErrNotFound)
+	case <-time.After(5 * time.Second):
+		t.Fatal("best-effort lookup timed out")
+	}
+
+	// Required lookup for inode 2 must trigger fresh scan #2; a concurrent required
+	// lookup for inode 3 joins scan #2 and shares its result.
+	select {
+	case <-secondStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fresh scan #2 was not started for late required waiter")
+	}
+
+	secondWaiterJoined := make(chan struct{}, 1)
+	c.access.Lock()
+	c.onJoinScan = func(scope uint32) {
+		if scope == 42 {
+			select {
+			case secondWaiterJoined <- struct{}{}:
+			default:
+			}
+		}
+	}
+	c.access.Unlock()
+
+	thirdResult := make(chan findResult, 1)
+	go func() {
+		p, err := c.find(context.Background(), 3, 42, true)
+		thirdResult <- findResult{p, err}
+	}()
+	select {
+	case <-secondWaiterJoined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("third waiter did not join fresh scan #2")
+	}
+	close(releaseSecond)
+
+	for _, ch := range []struct {
+		ch   chan findResult
+		want string
+	}{{reqResult, "two"}, {thirdResult, "three"}} {
+		select {
+		case res := <-ch.ch:
+			require.NoError(t, res.err)
+			require.Equal(t, ch.want, res.path)
+		case <-time.After(5 * time.Second):
+			t.Fatal("required lookup timed out")
+		}
+	}
+	require.EqualValues(t, 2, calls.Load())
+
+	// Inode 4 must not have been negative-cached by the best-effort lookup above.
+	path4, err := c.find(context.Background(), 4, 42, true)
+	require.NoError(t, err)
+	require.Equal(t, "four", path4)
+	require.EqualValues(t, 3, calls.Load())
+}
+
 func TestProcessPathCacheCapacity(t *testing.T) {
 	c := newProcessPathCache(func(context.Context, uint32) (map[uint32]string, error) { return nil, nil })
 	defer c.close()

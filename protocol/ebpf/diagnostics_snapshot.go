@@ -335,6 +335,20 @@ func (i *Inbound) diagnosticsLocked() EBPFDiagnostics {
 		var sampleError error
 		if scheduler := i.cgroupRecovery(); scheduler != nil {
 			state := scheduler.Diagnostics()
+			diagnostics.Recovery.CgroupReclaim = &adapter.EBPFCgroupReclaimDiagnostics{
+				Scans: state.ReleasedSocketScans, ScannedEntries: state.ReleasedSocketEntriesScanned,
+				CandidateDuplicates: state.ReleasedSocketDuplicates, ReclaimedSockets: state.ReleasedSocketsReclaimed,
+				SkippedScans: state.ReleasedSocketScanSkips, LastSkipReason: state.ReleasedSocketSkipReason,
+				Failures: state.ReleasedSocketScanFailures, Pressure: state.ReleasedSocketPressure,
+				PressureActivations: state.ReleasedSocketPressures,
+				NamespaceChecks:     state.LivenessNamespaceChecks, SocketDumps: state.LivenessDumps,
+				DumpCookies: state.LivenessCookies, NamespaceTimeNS: state.LivenessNamespaceTimeNS,
+				DumpTimeNS: state.LivenessDumpTimeNS, Backend: state.ReclaimBackend,
+				FallbackReason: state.DestroyFallbackReason, ReconcileIntervalNS: state.ReconcileIntervalNS,
+				DestroyEvents: state.DestroyEvents, DestroyReclaimed: state.DestroyReclaimed,
+				DestroyLossIncidents: state.DestroyLossIncidents, DestroyQueueOverflows: state.DestroyQueueOverflows,
+				DestroyReaderFailures: state.DestroyReaderFailures,
+			}
 			diagnostics.Recovery.CgroupRingbufDropsKnown = state.KernelEventDropsKnown
 			diagnostics.Recovery.CgroupRingbufDrops = state.KernelEventDrops
 			diagnostics.Recovery.CgroupDeadlineOverflows = state.DeadlineOverflows
