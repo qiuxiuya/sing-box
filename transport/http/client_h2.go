@@ -13,8 +13,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, bool, error) {
@@ -26,7 +24,7 @@ func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, boo
 		return nil, false, err
 	}
 	negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
-	if negotiatedProtocol == http2.NextProtoTLS || (c.tunnelMode == TunnelModeCloudflareWARP && negotiatedProtocol == "") {
+	if negotiatedProtocol == "h2" || (c.tunnelMode == TunnelModeCloudflareWARP && negotiatedProtocol == "") {
 		return conn, true, nil
 	}
 	if c.tunnelMode == TunnelModeCloudflareWARP {

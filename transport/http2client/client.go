@@ -13,16 +13,19 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
-
-	"golang.org/x/net/http2"
 )
 
-type DialFunc func(ctx context.Context) (conn net.Conn, isHTTP2 bool, err error)
+type clientConn interface {
+	http.RoundTripper
+	Reserve() error
+	Close() error
+}
 
 type Client struct {
-	transport *http2.Transport
-	dial      DialFunc
+	dial      func(ctx context.Context) (clientConn, net.Conn, error)
 	access    sync.Mutex
 	sessions  []*Session
 	dialing   *dialOffer
@@ -31,7 +34,7 @@ type Client struct {
 
 type Session struct {
 	client     *Client
-	clientConn *clientConn
+	clientConn clientConn
 	streams    int
 }
 
@@ -40,11 +43,41 @@ type dialOffer struct {
 	err  error
 }
 
-func NewClient(transport *http2.Transport, dial DialFunc) *Client {
-	return &Client{
-		transport: transport,
-		dial:      dial,
+func NewClient(dialer N.Dialer, serverAddr M.Socksaddr, transport *http.Transport) *Client {
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, serverAddr)
 	}
+	return &Client{
+		dial: func(ctx context.Context) (clientConn, net.Conn, error) {
+			conn, err := transport.NewClientConn(ctx, "http", serverAddr.String())
+			return conn, nil, err
+		},
+	}
+}
+
+type DialFunc func(ctx context.Context) (conn net.Conn, isHTTP2 bool, err error)
+
+func NewTunnelClient(config *http.HTTP2Config, dial DialFunc) (*Client, error) {
+	newConn, err := newTunnelTransport(&http.Transport{HTTP2: config, DisableCompression: true})
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		dial: func(ctx context.Context) (clientConn, net.Conn, error) {
+			conn, isHTTP2, err := dial(ctx)
+			if err != nil || !isHTTP2 {
+				return nil, conn, err
+			}
+			clientConn, err := newConn(conn)
+			if err != nil {
+				conn.Close()
+				return nil, nil, E.Cause(err, "create HTTP/2 connection")
+			}
+			return clientConn, nil, nil
+		},
+	}, nil
 }
 
 func (c *Client) Acquire(ctx context.Context) (*Session, net.Conn, error) {
@@ -58,7 +91,7 @@ func (c *Client) Acquire(ctx context.Context) (*Session, net.Conn, error) {
 			if reserved != nil {
 				return false
 			}
-			if session.clientConn.reserveNewRequest() {
+			if session.clientConn.Reserve() == nil {
 				reserved = session
 				return false
 			}
@@ -93,15 +126,7 @@ func (c *Client) Acquire(ctx context.Context) (*Session, net.Conn, error) {
 }
 
 func (c *Client) dialSession(ctx context.Context, offer *dialOffer) (*Session, net.Conn, error) {
-	conn, isHTTP2, err := c.dial(adapter.ContextForMultiplexSession(ctx))
-	var clientConn *clientConn
-	if err == nil && isHTTP2 {
-		clientConn, err = newClientConn(c.transport, conn)
-		if err != nil {
-			conn.Close()
-			err = E.Cause(err, "create HTTP/2 connection")
-		}
-	}
+	clientConn, conn, err := c.dial(adapter.ContextForMultiplexSession(ctx))
 	c.access.Lock()
 	defer c.access.Unlock()
 	defer close(offer.done)
@@ -123,7 +148,7 @@ func (c *Client) dialSession(ctx context.Context, offer *dialOffer) (*Session, n
 		clientConn.Close()
 		return nil, nil, net.ErrClosed
 	}
-	clientConn.reserveNewRequest()
+	clientConn.Reserve()
 	session := &Session{client: c, clientConn: clientConn, streams: 1}
 	c.sessions = append(c.sessions, session)
 	return session, nil, nil
@@ -195,7 +220,7 @@ func (s *Session) newStream(ctx context.Context, request *http.Request) (*Stream
 func (s *Session) RoundTrip(ctx context.Context, request *http.Request) (*StreamConn, *http.Response, error) {
 	stream, request := s.newStream(ctx, request)
 	stop := context.AfterFunc(ctx, stream.cancel)
-	response, err := s.clientConn.roundTrip(request)
+	response, err := s.clientConn.RoundTrip(request)
 	if !stop() {
 		if err == nil {
 			response.Body.Close()
@@ -291,7 +316,7 @@ func (s *Session) OpenEarly(
 		stopHandshakeTimer()
 	}
 	go func() {
-		response, err := s.clientConn.roundTrip(request)
+		response, err := s.clientConn.RoundTrip(request)
 		stopHandshakeTimer()
 		if err != nil {
 			var finalErr error
@@ -371,7 +396,7 @@ func (s *Session) Open(ctx context.Context, request *http.Request, responseTimeo
 		responseTimer = time.AfterFunc(responseTimeout, stream.cancel)
 	}
 	go func() {
-		response, err := s.clientConn.roundTrip(request)
+		response, err := s.clientConn.RoundTrip(request)
 		if responseTimer != nil && !responseTimer.Stop() {
 			if err == nil {
 				response.Body.Close()

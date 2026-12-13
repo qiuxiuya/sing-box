@@ -19,8 +19,9 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -31,10 +32,10 @@ const (
 	handshakeClosed
 )
 
-type tunnelRequest struct {
+type ClientTunnelRequest struct {
 	protocol            string
 	url                 *url.URL
-	destination         M.Socksaddr
+	http2PlainConnect   bool
 	originAuthorization bool
 	// fastOpen returns the tunnel once the request is sent, before the response
 	// arrives. The response is verified asynchronously under handshakeDeadline
@@ -45,17 +46,29 @@ type tunnelRequest struct {
 	handshakeTimeout  time.Duration
 }
 
-func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (io.ReadWriteCloser, error) {
+func NewClientTunnelRequest(protocol string, path string, http2ConnectMode string) (*ClientTunnelRequest, error) {
+	if !httpguts.ValidHeaderFieldName(protocol) {
+		return nil, E.New("invalid tunnel protocol: ", protocol)
+	}
+	switch http2ConnectMode {
+	case "", "extended", "plain":
+	default:
+		return nil, E.New("unknown HTTP/2 CONNECT mode: ", http2ConnectMode)
+	}
 	requestURL, err := url.ParseRequestURI(path)
 	if err != nil {
 		return nil, E.Cause(err, "parse tunnel path")
 	}
-	conn, stream, err := c.openTunnel(ctx, tunnelRequest{
+	return &ClientTunnelRequest{
 		protocol:            protocol,
 		url:                 &url.URL{Path: requestURL.Path, RawPath: requestURL.RawPath, RawQuery: requestURL.RawQuery},
-		destination:         c.server,
+		http2PlainConnect:   http2ConnectMode == "plain",
 		originAuthorization: true,
-	})
+	}, nil
+}
+
+func (c *Client) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (io.ReadWriteCloser, error) {
+	conn, stream, err := c.openTunnel(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -65,16 +78,18 @@ func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (
 	return conn, nil
 }
 
-func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Conn, DatagramStream, error) {
+func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
 	if request.fastOpen {
-		if request.handshakeDeadline.IsZero() {
+		requestCopy := *request
+		if requestCopy.handshakeDeadline.IsZero() {
 			if deadline, ok := ctx.Deadline(); ok {
-				request.handshakeDeadline = deadline
+				requestCopy.handshakeDeadline = deadline
 			}
 		}
-		if request.handshakeTimeout <= 0 {
-			request.handshakeTimeout = c.effectiveHandshakeTimeout()
+		if requestCopy.handshakeTimeout <= 0 {
+			requestCopy.handshakeTimeout = c.effectiveHandshakeTimeout()
 		}
+		request = &requestCopy
 	}
 	if c.http3Available() && (c.tunnelMode == TunnelModeCloudflareWARP || !c.http3ExtendedConnectUnsupported.Load()) {
 		resetGen := c.http3ResetGeneration()
@@ -111,16 +126,20 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 			}
 			return nil, nil, ErrHTTP2Unsupported
 		}
-		streamConn, connectErr := c.openTunnelWARPHTTP2(ctx, session, request)
+		streamConn, connectErr := c.openTunnelHTTP2(ctx, session, request)
 		if connectErr != nil {
 			return nil, nil, connectErr
 		}
 		return streamConn, nil, nil
 	}
-	if !extendedConnectAvailable && c.http2 != nil && c.disableVersionFallback {
-		return nil, nil, errExtendedConnectUnavailable
+	http2Available := c.http2 != nil && !c.http2Unsupported.Load()
+	if http2Available && !request.http2PlainConnect {
+		if !extendedConnectAvailable && c.disableVersionFallback {
+			return nil, nil, errExtendedConnectUnavailable
+		}
+		http2Available = extendedConnectAvailable && !c.http2ExtendedConnectUnsupported.Load()
 	}
-	if extendedConnectAvailable && c.http2 != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
+	if http2Available {
 		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
 			return nil, nil, err
@@ -148,7 +167,7 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 	return c.openTunnelHTTP1AndClose(ctx, conn, request)
 }
 
-func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, DatagramStream, error) {
+func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
 	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request)
 	if err != nil {
 		conn.Close()
@@ -160,7 +179,7 @@ func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, req
 	return tunnelConn, nil, nil
 }
 
-func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, error) {
+func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 	})
@@ -315,18 +334,34 @@ func (c *http1EarlyConn) NeedAdditionalReadDeadline() bool {
 	return true
 }
 
-func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Session, request tunnelRequest) (net.Conn, error) {
-	requestURL := *request.url
-	requestURL.Scheme = "https"
-	requestURL.Host = c.authority()
+func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Session, request *ClientTunnelRequest) (net.Conn, error) {
+	warpMode := c.tunnelMode == TunnelModeCloudflareWARP
+	var header http.Header
+	if warpMode {
+		header = buildRequestHeader(c.headers, "", false)
+		header.Del(":protocol")
+		header.Del("Capsule-Protocol")
+		header.Set("cf-connect-proto", request.protocol)
+		header.Set("pq-enabled", "false")
+	} else {
+		header = buildRequestHeader(c.headers, c.authorization, request.originAuthorization)
+	}
 	httpRequest := &http.Request{
 		Method: http.MethodConnect,
-		URL:    &requestURL,
 		Host:   c.authority(),
-		Header: buildRequestHeader(c.headers, c.authorization, request.originAuthorization),
+		Header: header,
 	}
-	httpRequest.Header.Set(":protocol", request.protocol)
-	httpRequest.Header.Set("Capsule-Protocol", "?1")
+	if warpMode || request.http2PlainConnect {
+		httpRequest.Host = parseAuthority(httpRequest.Host, 443).String()
+		httpRequest.URL = &url.URL{Host: httpRequest.Host}
+	} else {
+		requestURL := *request.url
+		requestURL.Scheme = "https"
+		requestURL.Host = httpRequest.Host
+		httpRequest.URL = &requestURL
+		httpRequest.Header.Set(":protocol", request.protocol)
+		httpRequest.Header.Set("Capsule-Protocol", "?1")
+	}
 	var (
 		streamConn *http2client.StreamConn
 		err        error
@@ -337,40 +372,15 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Sessi
 		streamConn, err = roundTripHTTP2(ctx, session, httpRequest)
 	}
 	if err != nil {
+		if warpMode {
+			return nil, wrapWARPAuthError(err)
+		}
 		return nil, err
 	}
+	if warpMode {
+		return newClientTunnelConn(streamConn, c.server), nil
+	}
 	return streamConn, nil
-}
-
-func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2client.Session, request tunnelRequest) (net.Conn, error) {
-	authority := authorityWithDefaultPort(c.authority(), "443")
-	headers := buildRequestHeader(c.headers, "", false)
-	headers.Del(":protocol")
-	headers.Del("Capsule-Protocol")
-	headers.Set("cf-connect-proto", request.protocol)
-	headers.Set("pq-enabled", "false")
-	httpRequest := &http.Request{
-		Method: http.MethodConnect,
-		URL:    &url.URL{Host: authority},
-		Host:   authority,
-		Header: headers,
-	}
-	streamConn, err := roundTripHTTP2(ctx, session, httpRequest)
-	if err != nil {
-		return nil, wrapWARPAuthError(err)
-	}
-	return newClientTunnelConn(streamConn, request.destination), nil
-}
-
-func authorityWithDefaultPort(authority string, defaultPort string) string {
-	if authority == "" {
-		return ""
-	}
-	if _, _, err := net.SplitHostPort(authority); err == nil {
-		return authority
-	}
-	host := strings.TrimPrefix(strings.TrimSuffix(authority, "]"), "[")
-	return net.JoinHostPort(host, defaultPort)
 }
 
 const warpAccessDeniedMessage = "WARP authentication rejected (tls: access denied): check that warp.private_key is enrolled for this Consumer/Zero Trust registration and tls.server_name matches"

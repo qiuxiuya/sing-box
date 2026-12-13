@@ -5,6 +5,7 @@ import (
 	"reflect"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -139,6 +140,18 @@ func (a *Adapter) UpdateNodes(outOpts []option.Outbound, epOpts []option.Endpoin
 			if ownedEP != nil && reflect.DeepEqual(*node.endpoint, a.appliedEndpoints[node.tag]) {
 				epByTag[node.tag] = ownedEP
 				continue
+			}
+			if a.Type() != C.ProviderTypeInline {
+				if serverOptions, isIKEv2Server := node.options.(*option.IKEv2ServerEndpointOptions); isIKEv2Server && serverOptions != nil && serverOptions.CertificateProvider != nil && !serverOptions.CertificateProvider.IsShared() {
+					updateErr = E.Errors(updateErr, E.Cause(E.New("inline certificate_provider is not supported for dynamic provider ikev2-server endpoint; reference a shared certificate_provider tag instead"), node.tag))
+					if ownedEP != nil {
+						epByTag[node.tag] = ownedEP
+					} else if ownedOut != nil {
+						outByTag[node.tag] = ownedOut
+						retainedOutTags = append(retainedOutTags, node.tag)
+					}
+					continue
+				}
 			}
 			err := a.endpoint.Replace(ctx, a.router, a.logFactory.NewLogger("endpoint/"+node.kind+"["+node.tag+"]"), node.tag, node.kind, node.options)
 			if err != nil {

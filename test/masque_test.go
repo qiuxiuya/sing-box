@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -17,8 +18,10 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/quic-go/quicvarint"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json/badjson"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -26,7 +29,9 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -188,6 +193,88 @@ func TestMASQUEVersionFallback(t *testing.T) {
 	testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
 }
 
+func TestMASQUEHTTP2ConnectMode(t *testing.T) {
+	address := netip.MustParsePrefix("10.8.0.2/32")
+	destination := netip.MustParseAddrPort("192.0.2.1:1234")
+	for _, mode := range []string{"plain", "extended"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				assert.Equal(t, 2, request.ProtoMajor)
+				assert.Equal(t, http.MethodConnect, request.Method)
+				if mode == "plain" {
+					assert.Equal(t, "example.org:443", request.Host)
+					assert.Empty(t, request.URL.Path)
+					assert.Empty(t, request.Header.Get(":protocol"))
+					assert.Empty(t, request.Header.Get("Capsule-Protocol"))
+				} else {
+					assert.Equal(t, "example.org", request.Host)
+					assert.Equal(t, "/vpn", request.URL.Path)
+					assert.Equal(t, "example-ip", request.Header.Get(":protocol"))
+					assert.Equal(t, "?1", request.Header.Get("Capsule-Protocol"))
+					writer.Header().Set("Capsule-Protocol", "?1")
+				}
+				assert.Equal(t, "example-ip", request.Header.Get("X-Connect-Proto"))
+				writer.(http.Flusher).Flush()
+
+				capsuleType, reader, err := http3.NewCapsuleParser(request.Body).Next()
+				if !assert.NoError(t, err) || !assert.Zero(t, capsuleType) {
+					return
+				}
+				packet, err := io.ReadAll(reader)
+				if !assert.NoError(t, err) {
+					return
+				}
+				payload, isUDP := endpointUDPPayload(packet)
+				if !assert.True(t, isUDP) {
+					return
+				}
+				ipHeader := header.IPv4(packet)
+				assert.Equal(t, address.Addr(), ipHeader.SourceAddr())
+				source := netip.AddrPortFrom(ipHeader.SourceAddr(), header.UDP(ipHeader.Payload()).SourcePort())
+				response := newOpenVPNDataPathUDPPacket(destination, source, payload)
+				assert.NoError(t, http3.WriteCapsule(quicvarint.NewWriter(writer), 0, response))
+				writer.(http.Flusher).Flush()
+				<-request.Context().Done()
+			}))
+			server.EnableHTTP2 = true
+			require.NoError(t, http2.ConfigureServer(server.Config, nil))
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			instance := startInstance(t, masqueInstanceOptions(C.TypeMASQUEClient, &option.MASQUEClientEndpointOptions{
+				ServerOptions: option.ServerOptions{
+					Server:     "127.0.0.1",
+					ServerPort: uint16(server.Listener.Addr().(*net.TCPAddr).Port),
+				},
+				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+					TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+				},
+				Headers: badoption.HTTPHeader{
+					"Host":            {"example.org"},
+					"X-Connect-Proto": {"example-ip"},
+				},
+				Version:                 2,
+				DisableVersionFallback:  true,
+				Path:                    "/vpn",
+				Protocol:                "example-ip",
+				HTTP2ConnectMode:        mode,
+				CapsuleIncludeContextID: common.Ptr(false),
+				Address:                 []netip.Prefix{address},
+				OnDemand:                true,
+			}, reserveOpenVPNTCPPort(t), ""))
+			endpoint, loaded := instance.Endpoint().Get("masque")
+			require.True(t, loaded)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, err := endpoint.DialContext(ctx, N.NetworkUDP, M.SocksaddrFromNetIP(destination))
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			require.NoError(t, writeAndReadPacketEcho(conn, []byte("ping")))
+		})
+	}
+}
+
 func TestMASQUEVersionFallbackUDPBlackhole(t *testing.T) {
 	for _, version := range []int{2, 1} {
 		t.Run(strconv.Itoa(version), func(t *testing.T) {
@@ -250,7 +337,6 @@ func TestMASQUEVersionFallbackAfterHTTP3Failure(t *testing.T) {
 	require.EqualValues(t, 1, requests.Load(), "a failed H3 session must fall back on reconnect")
 	testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
 }
-
 func TestMASQUEAdvertiseRoutes(t *testing.T) {
 	environment := startMASQUE(t, nil, 0, false, 0, nil, []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")})
 	readinessPort := reserveOpenVPNEchoPort(t)
@@ -506,13 +592,21 @@ func TestMASQUETCPCongestionShadowsocks(t *testing.T) {
 
 func TestMASQUEReservedAddressModes(t *testing.T) {
 	const reservedIP = "10.8.0.8"
+	type modeCase struct {
+		name        string
+		address     []netip.Prefix
+		addressMode string
+	}
+	modes := []modeCase{
+		{name: "dynamic"},
+		{name: "static_default", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}},
+		{name: "static_explicit", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}, addressMode: "static"},
+		{name: "request_match", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}, addressMode: "request"},
+		{name: "request_fallback_to_reserved", address: []netip.Prefix{netip.MustParsePrefix("10.8.0.99/24")}, addressMode: "request"},
+	}
 	for _, version := range []int{3, 2, 1} {
-		for _, staticClient := range []bool{false, true} {
-			mode := "dynamic"
-			if staticClient {
-				mode = "static"
-			}
-			t.Run("HTTP"+strconv.Itoa(version)+"/"+mode, func(t *testing.T) {
+		for _, tc := range modes {
+			t.Run("HTTP"+strconv.Itoa(version)+"/"+tc.name, func(t *testing.T) {
 				environment := startMASQUEConfigured(t, []int{version}, version, true, 1280, nil, nil, func(server, client *option.Options) {
 					serverEndpoint := server.Endpoints[0].Options.(*option.MASQUEServerEndpointOptions)
 					serverEndpoint.Users = []option.MASQUEServerUser{{
@@ -520,10 +614,9 @@ func TestMASQUEReservedAddressModes(t *testing.T) {
 						Password: "password",
 						Address:  []netip.Addr{netip.MustParseAddr(reservedIP)},
 					}}
-					if staticClient {
-						clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
-						clientEndpoint.Address = []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}
-					}
+					clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+					clientEndpoint.Address = tc.address
+					clientEndpoint.AddressMode = tc.addressMode
 				})
 				// Verify bidirectional TCP & UDP: client -> server and server -> client reserved IP.
 				testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
@@ -965,6 +1058,7 @@ func TestMASQUEClientRequestedIPMixedTopology(t *testing.T) {
 		}
 		if n.clientStatic {
 			clientOpts.Address = []netip.Prefix{netip.MustParsePrefix(n.ip + "/24")}
+			clientOpts.AddressMode = "request"
 		}
 		return option.Options{
 			Endpoints: []option.Endpoint{{
@@ -1015,7 +1109,8 @@ func TestMASQUEClientRequestedIPMixedTopology(t *testing.T) {
 		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
 	}
 
-	// Conflicting client requesting B's online 10.80.1.8/24 must fail with explicit rejection without disturbing B/C/D.
+	// Conflicting client requesting B's online 10.80.1.8/24 must fall back to another
+	// usable dynamic IP without disturbing B/C/D.
 	conflictProxy := reserveOpenVPNTCPPort(t)
 	conflictClient := startInstance(t, masqueInstanceOptions(C.TypeMASQUEClient, &option.MASQUEClientEndpointOptions{
 		ServerOptions:          option.ServerOptions{Server: "127.0.0.1", ServerPort: masquePort},
@@ -1024,22 +1119,31 @@ func TestMASQUEClientRequestedIPMixedTopology(t *testing.T) {
 		Version:                3,
 		DisableVersionFallback: true,
 		Address:                []netip.Prefix{netip.MustParsePrefix("10.80.1.8/24")},
+		AddressMode:            "request",
 		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
 			TLS: &option.OutboundTLSOptions{Enabled: true, ServerName: "example.org", CertificatePath: certPem},
 		},
 	}, conflictProxy, "127.0.0.1"))
 	conflictEndpoint, loaded := conflictClient.Endpoint().Get("masque")
 	require.True(t, loaded)
-	conflictDialer, ok := conflictEndpoint.(N.Dialer)
+	conflictPortEP, ok := conflictEndpoint.(interface{ PortAddresses() (netip.Addr, netip.Addr) })
 	require.True(t, ok)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	conn, err := conflictDialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("10.80.1.1", 80))
-	cancel()
-	if err == nil {
-		conn.Close()
-	}
-	require.ErrorContains(t, err, "server rejected requested address 10.80.1.8")
-	// Verify B/C/D remain completely unaffected while the conflicting client is still running.
+	var fallbackIP netip.Addr
+	require.Eventually(t, func() bool {
+		v4, _ := conflictPortEP.PortAddresses()
+		if !v4.IsValid() {
+			return false
+		}
+		fallbackIP = v4
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "conflicting request client must fall back to a server-assigned IP")
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.1"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.8"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.9"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.10"), fallbackIP)
+	require.True(t, netip.MustParsePrefix("10.80.1.0/24").Contains(fallbackIP))
+
+	// Verify B/C/D remain completely unaffected while the conflicting client is running on its fallback IP.
 	for _, n := range nodes {
 		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
 	}
@@ -1058,4 +1162,34 @@ func TestMASQUEClientRequestedIPMixedTopology(t *testing.T) {
 	for _, n := range nodes {
 		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
 	}
+}
+
+func TestMASQUERequestedAddressSingleStackAndFamilyFilter(t *testing.T) {
+	t.Run("dual_stack_client_against_ipv4_only_server", func(t *testing.T) {
+		environment := startMASQUEConfigured(t, []int{3}, 3, true, 1280, nil, nil, func(server, client *option.Options) {
+			clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+			clientEndpoint.Address = []netip.Prefix{
+				netip.MustParsePrefix("10.8.0.50/24"),
+				netip.MustParsePrefix("fd00::50/64"),
+			}
+			clientEndpoint.AddressMode = "request"
+		})
+		testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+		testSuitOpenVPN(t, environment.serverProxyPort, reserveOpenVPNEchoPort(t), "10.8.0.50")
+	})
+
+	t.Run("ipv4_only_client_against_dual_stack_server", func(t *testing.T) {
+		environment := startMASQUEConfigured(t, []int{3}, 3, true, 1280, nil, nil, func(server, client *option.Options) {
+			serverEndpoint := server.Endpoints[0].Options.(*option.MASQUEServerEndpointOptions)
+			serverEndpoint.Address = []netip.Prefix{
+				netip.MustParsePrefix("10.8.0.1/24"),
+				netip.MustParsePrefix("fd80:8::1/64"),
+			}
+			clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+			clientEndpoint.Address = []netip.Prefix{netip.MustParsePrefix("10.8.0.51/24")}
+			clientEndpoint.AddressMode = "request"
+		})
+		testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+		testSuitOpenVPN(t, environment.serverProxyPort, reserveOpenVPNEchoPort(t), "10.8.0.51")
+	})
 }

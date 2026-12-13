@@ -24,9 +24,16 @@ type fallbackTestHTTP3 struct {
 	calls   int
 }
 
-func (c *fallbackTestHTTP3) OpenTunnel(ctx context.Context, _ tunnelRequest) (DatagramStream, error) {
+func (c *fallbackTestHTTP3) OpenTunnel(ctx context.Context, _ *ClientTunnelRequest) (DatagramStream, error) {
 	c.calls++
 	return nil, c.attempt(ctx)
+}
+
+func mustTestTunnelRequest(t *testing.T, protocol string, path string) *ClientTunnelRequest {
+	t.Helper()
+	request, err := NewClientTunnelRequest(protocol, path, "")
+	require.NoError(t, err)
+	return request
 }
 
 func (c *fallbackTestHTTP3) DialContext(ctx context.Context, _ M.Socksaddr) (net.Conn, error) {
@@ -84,7 +91,7 @@ func TestHTTP3TimeoutFallsBackWithRemainingDeadline(t *testing.T) {
 				var conn io.ReadWriteCloser
 				var err error
 				if tunnel {
-					conn, err = client.OpenTunnel(ctx, "connect-ip", "/")
+					conn, err = client.OpenTunnel(ctx, mustTestTunnelRequest(t, "connect-ip", "/"))
 				} else {
 					conn, err = client.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("example.net:80"))
 				}
@@ -127,7 +134,7 @@ func TestHTTP3FallbackRespectsCancellationAndDisable(t *testing.T) {
 				}}
 				tcp := &fallbackTestDialer{}
 				client := &Client{http3: h3, http1Dialer: tcp, disableVersionFallback: testCase.disable}
-				_, err := client.OpenTunnel(ctx, "connect-ip", "/")
+				_, err := client.OpenTunnel(ctx, mustTestTunnelRequest(t, "connect-ip", "/"))
 				require.ErrorIs(t, err, ctx.Err())
 				require.Zero(t, tcp.calls)
 				require.True(t, client.http3Available())
@@ -145,7 +152,7 @@ func TestHTTP3SessionFailureFallsBackOnReconnect(t *testing.T) {
 			client.ReportTunnelError(context.Canceled)
 			require.True(t, client.http3Available())
 			client.ReportTunnelError(E.Cause1(ErrHTTP3Unavailable, io.ErrUnexpectedEOF))
-			stream, err := client.OpenTunnel(t.Context(), "connect-ip", "/")
+			stream, err := client.OpenTunnel(t.Context(), mustTestTunnelRequest(t, "connect-ip", "/"))
 			if disable {
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 				require.Equal(t, 1, h3.calls)
@@ -165,7 +172,7 @@ func TestHTTP3ApplicationErrorDoesNotFallBack(t *testing.T) {
 	h3 := &fallbackTestHTTP3{attempt: func(context.Context) error { return applicationError }}
 	tcp := &fallbackTestDialer{}
 	client := &Client{http3: h3, http1Dialer: tcp}
-	_, err := client.OpenTunnel(t.Context(), "connect-ip", "/")
+	_, err := client.OpenTunnel(t.Context(), mustTestTunnelRequest(t, "connect-ip", "/"))
 	require.ErrorIs(t, err, applicationError)
 	require.Zero(t, tcp.calls)
 	require.True(t, client.http3Available())

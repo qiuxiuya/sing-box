@@ -38,6 +38,7 @@ type recordingLogger struct {
 	log.ContextLogger
 	mu    sync.Mutex
 	infos []string
+	warns []string
 }
 
 func newRecordingLogger() *recordingLogger {
@@ -48,6 +49,18 @@ func (l *recordingLogger) Info(args ...any) {
 	l.mu.Lock()
 	l.infos = append(l.infos, fmt.Sprint(args...))
 	l.mu.Unlock()
+}
+
+func (l *recordingLogger) Warn(args ...any) {
+	l.mu.Lock()
+	l.warns = append(l.warns, fmt.Sprint(args...))
+	l.mu.Unlock()
+}
+
+func (l *recordingLogger) warnCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.warns)
 }
 
 func (l *recordingLogger) assignedCount() int {
@@ -191,60 +204,82 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 	require.NoError(t, err)
 
 	testCases := []struct {
-		name      string
-		warp      bool
-		addresses []netip.Prefix
-		system    bool
-		mtu       uint32
-		expectMTU uint32
-		isStatic  bool
+		name           string
+		warp           bool
+		addresses      []netip.Prefix
+		addressMode    string
+		system         bool
+		mtu            uint32
+		expectMTU      uint32
+		expectPrestart bool
+		expectRequest  bool
 	}{
 		{
-			name:      "standard_static_system_default_mtu",
-			addresses: staticAddrs,
-			system:    true,
-			expectMTU: masque.DefaultMTU,
-			isStatic:  true,
+			name:           "standard_omitted_static_system_default_mtu",
+			addresses:      staticAddrs,
+			system:         true,
+			expectMTU:      masque.DefaultMTU,
+			expectPrestart: true,
 		},
 		{
-			name:      "standard_static_stack_explicit_mtu",
-			addresses: staticAddrs,
-			system:    false,
-			mtu:       1420,
-			expectMTU: 1420,
-			isStatic:  true,
+			name:           "standard_explicit_static_stack_explicit_mtu",
+			addresses:      staticAddrs,
+			addressMode:    masque.AddressModeStatic,
+			system:         false,
+			mtu:            1420,
+			expectMTU:      1420,
+			expectPrestart: true,
 		},
 		{
-			name:      "warp_static_system_default_mtu",
-			warp:      true,
-			addresses: staticAddrs,
-			system:    true,
-			expectMTU: masque.DefaultMTU,
-			isStatic:  true,
+			name:           "warp_static_system_default_mtu",
+			warp:           true,
+			addresses:      staticAddrs,
+			system:         true,
+			expectMTU:      masque.DefaultMTU,
+			expectPrestart: true,
 		},
 		{
-			name:      "warp_static_stack_explicit_mtu",
-			warp:      true,
-			addresses: staticAddrs,
-			system:    false,
-			mtu:       1380,
-			expectMTU: 1380,
-			isStatic:  true,
+			name:           "warp_static_stack_explicit_mtu",
+			warp:           true,
+			addresses:      staticAddrs,
+			system:         false,
+			mtu:            1380,
+			expectMTU:      1380,
+			expectPrestart: true,
 		},
 		{
-			name:      "dynamic_nil_system",
-			addresses: nil,
-			system:    true,
-			expectMTU: masque.DefaultMTU,
-			isStatic:  false,
+			name:           "request_system_defers_device_start",
+			addresses:      staticAddrs,
+			addressMode:    masque.AddressModeRequest,
+			system:         true,
+			expectMTU:      masque.DefaultMTU,
+			expectPrestart: false,
+			expectRequest:  true,
 		},
 		{
-			name:      "dynamic_empty_stack",
-			addresses: []netip.Prefix{},
-			system:    false,
-			mtu:       1400,
-			expectMTU: 1400,
-			isStatic:  false,
+			name:           "request_stack_defers_device_start",
+			addresses:      staticAddrs,
+			addressMode:    masque.AddressModeRequest,
+			system:         false,
+			mtu:            1410,
+			expectMTU:      1410,
+			expectPrestart: false,
+			expectRequest:  true,
+		},
+		{
+			name:           "dynamic_nil_system",
+			addresses:      nil,
+			system:         true,
+			expectMTU:      masque.DefaultMTU,
+			expectPrestart: false,
+		},
+		{
+			name:           "dynamic_empty_stack",
+			addresses:      []netip.Prefix{},
+			system:         false,
+			mtu:            1400,
+			expectMTU:      1400,
+			expectPrestart: false,
 		},
 	}
 
@@ -265,6 +300,7 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 				Version:                1,
 				DisableVersionFallback: true,
 				Address:                callerAddrs,
+				AddressMode:            tc.addressMode,
 			}
 			if tc.warp {
 				opts.Version = 2
@@ -281,10 +317,11 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 				callerAddrs[0] = netip.MustParsePrefix("198.51.100.9/32")
 			}
 
-			require.Equal(t, tc.isStatic, ep.hasStaticAddress)
+			require.Equal(t, tc.expectPrestart, ep.prestartDevice)
+			require.Equal(t, tc.expectRequest, ep.requestMode)
 			require.Equal(t, tc.expectMTU, ep.deviceOptions.MTU)
 			require.Equal(t, tc.expectMTU, ep.deviceOptions.Configuration.MTU)
-			if tc.isStatic {
+			if tc.expectPrestart {
 				require.Equal(t, staticAddrs, ep.deviceOptions.Configuration.Address)
 			} else {
 				require.Empty(t, ep.deviceOptions.Configuration.Address)
@@ -301,13 +338,13 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 
 			require.NoError(t, ep.Start(adapter.StartStateStart, scope))
 
-			if tc.isStatic {
-				require.Equal(t, int32(1), countingDev.startCount.Load(), "static address must start device in StartStateStart")
+			if tc.expectPrestart {
+				require.Equal(t, int32(1), countingDev.startCount.Load(), "static/WARP address must start device in StartStateStart")
 				devV4, devV6 := countingDev.PortAddresses()
 				require.Equal(t, staticAddrs[0].Addr(), devV4, "device itself already holds configured IPv4")
 				require.Equal(t, staticAddrs[1].Addr(), devV6, "device itself already holds configured IPv6")
 			} else {
-				require.Equal(t, int32(0), countingDev.startCount.Load(), "dynamic client must not start device in StartStateStart")
+				require.Equal(t, int32(0), countingDev.startCount.Load(), "request/dynamic client must not start device in StartStateStart")
 			}
 
 			// Before first UpdateConfiguration: session configuration and L3 PortAddresses remain unpublished.
@@ -329,9 +366,9 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 			require.Equal(t, int32(0), countingDev.waitWrites.Load())
 
 			// First UpdateConfiguration publishes session configuration, routes, assigned log, and PortAddresses
-			// without calling device.Start() a second time for static clients.
+			// without calling device.Start() a second time for prestarted static clients.
 			assignedAddrs := staticAddrs
-			if !tc.isStatic {
+			if !tc.expectPrestart {
 				assignedAddrs = []netip.Prefix{netip.MustParsePrefix("10.80.1.99/32")}
 			}
 			require.NoError(t, ep.UpdateConfiguration(masque.Configuration{
@@ -350,11 +387,17 @@ func TestClientEndpointStaticAddressDeviceLifecycle(t *testing.T) {
 			require.Equal(t, 1, recLog.assignedCount())
 
 			portV4, portV6 = ep.PortAddresses()
-			require.Equal(t, assignedAddrs[0].Addr(), portV4)
-			if len(assignedAddrs) > 1 {
-				require.Equal(t, assignedAddrs[1].Addr(), portV6)
-			} else {
+			if tc.expectRequest {
+				// requestMode gates PortAddresses on c.client.Ready(), which is false in this direct callback unit test.
+				require.False(t, portV4.IsValid())
 				require.False(t, portV6.IsValid())
+			} else {
+				require.Equal(t, assignedAddrs[0].Addr(), portV4)
+				if len(assignedAddrs) > 1 {
+					require.Equal(t, assignedAddrs[1].Addr(), portV6)
+				} else {
+					require.False(t, portV6.IsValid())
+				}
 			}
 
 			// Inbound packets are now forwarded to device.
@@ -518,22 +561,12 @@ func TestClientEndpointStaticDeviceColdStartRaces(t *testing.T) {
 	for _, order := range []string{"start_before_callback", "callback_before_start", "concurrent_overlap"} {
 		t.Run(order, func(t *testing.T) {
 			upgradeSent := make(chan struct{}, 1)
-			var onUpgrade func(conn net.Conn, reader *bufio.Reader)
-			if order == "concurrent_overlap" {
-				onUpgrade = func(conn net.Conn, reader *bufio.Reader) {
-					capType, payload, err := readStaticTestCapsule(reader)
-					if err != nil || capType != 2 {
-						return
-					}
-					if err := writeStaticTestCapsule(conn, 1, payload); err != nil {
-						return
-					}
-					select {
-					case upgradeSent <- struct{}{}:
-					default:
-					}
-					_, _ = io.Copy(io.Discard, reader)
+			onUpgrade := func(conn net.Conn, reader *bufio.Reader) {
+				select {
+				case upgradeSent <- struct{}{}:
+				default:
 				}
+				_, _ = io.Copy(io.Discard, reader)
 			}
 			serverAddr := startFakeStaticUpgradeServer(t, onUpgrade)
 
@@ -552,6 +585,7 @@ func TestClientEndpointStaticDeviceColdStartRaces(t *testing.T) {
 				Version:                1,
 				DisableVersionFallback: true,
 				Address:                []netip.Prefix{staticPrefix},
+				AddressMode:            masque.AddressModeStatic,
 			})
 			require.NoError(t, err)
 			ep := rawEP.(*ClientEndpoint)
@@ -647,6 +681,7 @@ func TestClientEndpointStaticDeviceStartFailureSharedAcrossColdStart(t *testing.
 				Version:                1,
 				DisableVersionFallback: true,
 				Address:                []netip.Prefix{staticPrefix},
+				AddressMode:            masque.AddressModeStatic,
 			})
 			require.NoError(t, err)
 			ep := rawEP.(*ClientEndpoint)
@@ -689,74 +724,86 @@ func TestClientEndpointStaticDeviceStartFailureSharedAcrossColdStart(t *testing.
 	}
 }
 
-func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
+func TestClientEndpointRequestedAddressDeferredDeviceLifecycle(t *testing.T) {
 	v4Prefix := netip.MustParsePrefix("10.80.3.5/24")
 	v6Prefix := netip.MustParsePrefix("fd80::5/64")
+	v4Initial := []byte{0, 4, 10, 80, 3, 2, 32}
 	v4Assign := []byte{1, 4, 10, 80, 3, 5, 32}
+	v4Fallback := []byte{0, 4, 10, 80, 3, 2, 32, 1, 4, 0, 0, 0, 0, 32}
+	v4OfficialAlt := []byte{1, 4, 10, 80, 9, 2, 32}
+	v4LiveReassign := []byte{0, 4, 10, 80, 9, 9, 32}
 	v6Addr := v6Prefix.Addr().As16()
 	v6Assign := append(append([]byte{2, 6}, v6Addr[:]...), 128)
 	bothAssign := append(slices.Clone(v4Assign), v6Assign...)
 
-	t.Run("partial_confirm_full_confirm_withdraw_and_reconnect", func(t *testing.T) {
+	t.Run("deferred_start_partial_confirm_live_reassignment_withdrawal_and_recovery", func(t *testing.T) {
 		var sessions atomic.Int32
+		initialSent := make(chan struct{}, 1)
 		partialSent := make(chan struct{}, 1)
 		confirmBoth := make(chan struct{})
 		withdrawV6 := make(chan struct{})
-		var confirmOnce, withdrawOnce sync.Once
-		t.Cleanup(func() {
+		withdrawAll := make(chan struct{})
+		recoverV4 := make(chan struct{})
+		var confirmOnce, withdrawV6Once, withdrawAllOnce, recoverOnce sync.Once
+		closeGates := func() {
 			confirmOnce.Do(func() { close(confirmBoth) })
-			withdrawOnce.Do(func() { close(withdrawV6) })
-		})
-		routeAdvertised := make(chan struct{}, 4)
-		secondSessionConfirmed := make(chan struct{}, 1)
+			withdrawV6Once.Do(func() { close(withdrawV6) })
+			withdrawAllOnce.Do(func() { close(withdrawAll) })
+			recoverOnce.Do(func() { close(recoverV4) })
+		}
+		routeCapsules := make(chan []byte, 8)
 
 		serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
-			n := sessions.Add(1)
+			sessions.Add(1)
+			// Push initial RequestID=0 dynamic IP before answering ADDRESS_REQUEST.
+			if err := writeStaticTestCapsule(conn, 1, v4Initial); err != nil {
+				return
+			}
 			capType, _, err := readStaticTestCapsule(reader)
 			if err != nil || capType != 2 {
 				return
 			}
-			// Continuously drain client capsules in the background so any premature
-			// ROUTE_ADVERTISEMENT sent during partial confirmation is observed immediately.
+			initialSent <- struct{}{}
 			readDone := make(chan struct{})
 			go func() {
 				defer close(readDone)
 				for {
-					ct, _, rErr := readStaticTestCapsule(reader)
+					ct, payload, rErr := readStaticTestCapsule(reader)
 					if rErr != nil {
 						return
 					}
 					if ct == 3 {
-						select {
-						case routeAdvertised <- struct{}{}:
-						default:
-						}
+						routeCapsules <- slices.Clone(payload)
 					}
 				}
 			}()
-			if n == 1 {
-				// Confirm only IPv4 first; dual-stack client must remain unready and not advertise routes.
-				if err := writeStaticTestCapsule(conn, 1, v4Assign); err != nil {
-					return
-				}
-				partialSent <- struct{}{}
-				<-confirmBoth
-				if err := writeStaticTestCapsule(conn, 1, bothAssign); err != nil {
-					return
-				}
-				<-withdrawV6
-				// Withdraw IPv6 by sending an ADDRESS_ASSIGN containing only IPv4.
-				_ = writeStaticTestCapsule(conn, 1, v4Assign)
-				<-readDone
+			// Confirm only IPv4 first; dual-stack client must remain unstarted & unready.
+			if err := writeStaticTestCapsule(conn, 1, v4Assign); err != nil {
 				return
 			}
-			// Reconnect session: confirm both addresses immediately.
+			partialSent <- struct{}{}
+			<-confirmBoth
 			if err := writeStaticTestCapsule(conn, 1, bothAssign); err != nil {
 				return
 			}
-			secondSessionConfirmed <- struct{}{}
+			<-withdrawV6
+			// Live partial withdrawal: drop IPv6, keep IPv4 on same session.
+			if err := writeStaticTestCapsule(conn, 1, v4Assign); err != nil {
+				return
+			}
+			<-withdrawAll
+			// Live full withdrawal: empty ADDRESS_ASSIGN keeps session open and hides PortAddresses.
+			if err := writeStaticTestCapsule(conn, 1, nil); err != nil {
+				return
+			}
+			<-recoverV4
+			// Live recovery with alternate IP on the same session.
+			if err := writeStaticTestCapsule(conn, 1, v4LiveReassign); err != nil {
+				return
+			}
 			<-readDone
 		})
+		t.Cleanup(closeGates)
 
 		ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
 		ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
@@ -773,7 +820,8 @@ func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
 			Version:                1,
 			DisableVersionFallback: true,
 			Address:                []netip.Prefix{v4Prefix, v6Prefix},
-			AdvertiseRoutes:        []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")},
+			AddressMode:            masque.AddressModeRequest,
+			AdvertiseRoutes:        []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24"), netip.MustParsePrefix("fd99::/48")},
 		})
 		require.NoError(t, err)
 		ep := rawEP.(*ClientEndpoint)
@@ -787,66 +835,164 @@ func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
 		scope.Add(ep.client.Close)
 		ep.startup.Initialize(scope, recLog, true, nil)
 
+		// Request mode must NOT prestart device at StartStateStart.
 		require.NoError(t, ep.Start(adapter.StartStateStart, scope))
-		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.Equal(t, int32(0), countingDev.startCount.Load())
 		require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
 
-		select {
-		case <-partialSent:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for partial IPv4 ADDRESS_ASSIGN")
-		}
+		<-initialSent
+		<-partialSent
 		time.Sleep(50 * time.Millisecond)
-		require.False(t, ep.client.Ready(), "partial confirmation must not mark session ready")
-		require.False(t, ep.state.Load().configured, "partial confirmation must not publish configuration")
+		require.Equal(t, int32(0), countingDev.startCount.Load(), "partial confirmation must not start device")
+		require.Equal(t, int32(0), countingDev.updateCount.Load(), "initial RequestID=0 + partial confirm must not call UpdateConfiguration")
+		require.False(t, ep.client.Ready())
+		require.False(t, ep.state.Load().configured)
 		p4, p6 := ep.PortAddresses()
 		require.False(t, p4.IsValid())
 		require.False(t, p6.IsValid())
 		select {
-		case <-routeAdvertised:
-			t.Fatal("advertise_routes must not be sent before full confirmation")
+		case <-routeCapsules:
+			t.Fatal("advertise_routes must not be sent before negotiation settles")
 		default:
 		}
 
+		// Complete both families -> single device.Start and single UpdateConfiguration with configured prefixes.
 		confirmOnce.Do(func() { close(confirmBoth) })
 		require.Eventually(t, func() bool {
 			return ep.client.Ready() && ep.state.Load().configured
 		}, 5*time.Second, 10*time.Millisecond)
 		select {
-		case <-routeAdvertised:
+		case payload := <-routeCapsules:
+			require.NotEmpty(t, payload, "expected dual-stack advertise_routes")
 		case <-time.After(5 * time.Second):
-			t.Fatal("expected advertise_routes after full confirmation")
+			t.Fatal("expected advertise_routes after negotiation settles")
 		}
 		require.Equal(t, int32(1), countingDev.startCount.Load())
-		require.Equal(t, []netip.Prefix{v4Prefix, v6Prefix}, countingDev.lastConfig().Address, "local prefix lengths must be preserved")
+		require.Equal(t, int32(1), countingDev.updateCount.Load())
+		require.Equal(t, []netip.Prefix{v4Prefix, v6Prefix}, countingDev.lastConfig().Address)
 		p4, p6 = ep.PortAddresses()
 		require.Equal(t, v4Prefix.Addr(), p4)
 		require.Equal(t, v6Prefix.Addr(), p6)
 
-		// Withdraw IPv6 -> session drops and reconnects cleanly without restarting device.
-		withdrawOnce.Do(func() { close(withdrawV6) })
-		select {
-		case <-secondSessionConfirmed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("expected reconnect after post-ready withdrawal")
-		}
+		// Withdraw IPv6 -> stays on same session, updates device to IPv4-only, re-advertises IPv4-only routes.
+		withdrawV6Once.Do(func() { close(withdrawV6) })
 		require.Eventually(t, func() bool {
-			return ep.client.Ready()
+			return slices.Equal(countingDev.lastConfig().Address, []netip.Prefix{v4Prefix})
 		}, 5*time.Second, 10*time.Millisecond)
-		require.Equal(t, int32(1), countingDev.startCount.Load(), "reconnect must not restart prestarted device")
+		require.True(t, ep.client.Ready())
+		require.Equal(t, int32(1), sessions.Load(), "partial withdrawal must not reconnect")
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		select {
+		case payload := <-routeCapsules:
+			require.NotEmpty(t, payload, "expected IPv4-only route advertisement update")
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected updated advertise_routes after IPv6 withdrawal")
+		}
+
+		// Full withdrawal -> clears ready & hides PortAddresses & withdraws advertised routes without disconnecting.
+		withdrawAllOnce.Do(func() { close(withdrawAll) })
+		require.Eventually(t, func() bool {
+			got4, got6 := ep.PortAddresses()
+			return !ep.client.Ready() && !got4.IsValid() && !got6.IsValid()
+		}, 5*time.Second, 10*time.Millisecond)
+		select {
+		case payload := <-routeCapsules:
+			require.Empty(t, payload, "full withdrawal must send empty ROUTE_ADVERTISEMENT")
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected empty ROUTE_ADVERTISEMENT on full withdrawal")
+		}
+		require.Equal(t, int32(1), sessions.Load(), "full withdrawal must keep session open")
+
+		// Recovery on same session with alternate IP -> strictly uses server /32 prefix and restores ready & PortAddresses.
+		recoverOnce.Do(func() { close(recoverV4) })
+		wantRecovered := netip.MustParsePrefix("10.80.9.9/32")
+		require.Eventually(t, func() bool {
+			got4, got6 := ep.PortAddresses()
+			return ep.client.Ready() && got4 == wantRecovered.Addr() && !got6.IsValid()
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, []netip.Prefix{wantRecovered}, countingDev.lastConfig().Address)
+		require.Equal(t, int32(1), sessions.Load())
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.Greater(t, recLog.warnCount(), 0)
 	})
 
-	t.Run("rejection_keeps_prestarted_device_without_publishing_session", func(t *testing.T) {
-		rejected := make(chan struct{}, 2)
+	t.Run("rejection_with_fallback_and_official_alternate_start_device_with_server_prefix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			reply   []byte
+			wantPfx netip.Prefix
+		}{
+			{"fork_server_rejection_with_id0_fallback", v4Fallback, netip.MustParsePrefix("10.80.3.2/32")},
+			{"official_server_alternate_same_id", v4OfficialAlt, netip.MustParsePrefix("10.80.9.2/32")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
+					capType, _, err := readStaticTestCapsule(reader)
+					if err != nil || capType != 2 {
+						return
+					}
+					_ = writeStaticTestCapsule(conn, 1, tc.reply)
+					_, _ = io.Copy(io.Discard, reader)
+				})
+				ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
+				ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+				recLog := newRecordingLogger()
+
+				rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-fb", option.MASQUEClientEndpointOptions{
+					ServerOptions:          option.ServerOptions{Server: serverAddr.Addr().String(), ServerPort: serverAddr.Port()},
+					MASQUEEndpointOptions:  option.MASQUEEndpointOptions{System: true},
+					Version:                1,
+					DisableVersionFallback: true,
+					Address:                []netip.Prefix{v4Prefix},
+					AddressMode:            masque.AddressModeRequest,
+				})
+				require.NoError(t, err)
+				ep := rawEP.(*ClientEndpoint)
+
+				countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+				scope := adapter.NewScope(ctx, recLog)
+				t.Cleanup(func() { require.NoError(t, scope.Close()) })
+				ep.device = countingDev
+				ep.deviceOptions = nil
+				scope.Add(countingDev.Close)
+				scope.Add(ep.client.Close)
+				ep.startup.Initialize(scope, recLog, true, nil)
+
+				require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+				require.Equal(t, int32(0), countingDev.startCount.Load())
+				require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
+
+				require.Eventually(t, func() bool {
+					return ep.client.Ready() && ep.state.Load().configured
+				}, 5*time.Second, 10*time.Millisecond)
+				require.Equal(t, int32(1), countingDev.startCount.Load())
+				require.Equal(t, int32(1), countingDev.updateCount.Load())
+				require.Equal(t, []netip.Prefix{tc.wantPfx}, countingDev.lastConfig().Address, "fallback must strictly use server prefix")
+				p4, p6 := ep.PortAddresses()
+				require.Equal(t, tc.wantPfx.Addr(), p4)
+				require.False(t, p6.IsValid())
+				require.Greater(t, recLog.warnCount(), 0)
+			})
+		}
+	})
+
+	t.Run("double_rejection_leaves_device_unstarted", func(t *testing.T) {
+		bothRejected := make(chan struct{}, 2)
 		serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
 			capType, _, err := readStaticTestCapsule(reader)
 			if err != nil || capType != 2 {
 				return
 			}
-			// RFC 9484 §4.7.2 rejection: 0.0.0.0/32 for requestID 1.
+			// First rejection without fallback triggers wildcard retry (RequestID=3).
 			_ = writeStaticTestCapsule(conn, 1, []byte{1, 4, 0, 0, 0, 0, 32})
+			capType2, _, err := readStaticTestCapsule(reader)
+			if err != nil || capType2 != 2 {
+				return
+			}
+			// Reject wildcard retry too.
+			_ = writeStaticTestCapsule(conn, 1, []byte{3, 4, 0, 0, 0, 0, 32})
 			select {
-			case rejected <- struct{}{}:
+			case bothRejected <- struct{}{}:
 			default:
 			}
 			_, _ = io.Copy(io.Discard, reader)
@@ -857,16 +1003,12 @@ func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
 		recLog := newRecordingLogger()
 
 		rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-rej", option.MASQUEClientEndpointOptions{
-			ServerOptions: option.ServerOptions{
-				Server:     serverAddr.Addr().String(),
-				ServerPort: serverAddr.Port(),
-			},
-			MASQUEEndpointOptions: option.MASQUEEndpointOptions{
-				System: true,
-			},
+			ServerOptions:          option.ServerOptions{Server: serverAddr.Addr().String(), ServerPort: serverAddr.Port()},
+			MASQUEEndpointOptions:  option.MASQUEEndpointOptions{System: true},
 			Version:                1,
 			DisableVersionFallback: true,
 			Address:                []netip.Prefix{v4Prefix},
+			AddressMode:            masque.AddressModeRequest,
 		})
 		require.NoError(t, err)
 		ep := rawEP.(*ClientEndpoint)
@@ -881,19 +1023,19 @@ func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
 		ep.startup.Initialize(scope, recLog, true, nil)
 
 		require.NoError(t, ep.Start(adapter.StartStateStart, scope))
-		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.Equal(t, int32(0), countingDev.startCount.Load())
 		require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
 
 		select {
-		case <-rejected:
+		case <-bothRejected:
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for server rejection")
+			t.Fatal("timed out waiting for wildcard retry and second rejection")
 		}
 		time.Sleep(50 * time.Millisecond)
 		require.False(t, ep.client.Ready())
 		require.False(t, ep.state.Load().configured)
 		require.Equal(t, int32(0), countingDev.updateCount.Load())
-		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.Equal(t, int32(0), countingDev.startCount.Load(), "device must stay unstarted when all negotiations fail")
 		p4, p6 := ep.PortAddresses()
 		require.False(t, p4.IsValid())
 		require.False(t, p6.IsValid())

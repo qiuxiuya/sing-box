@@ -116,15 +116,29 @@ func TestMASQUEClientStaticAddressOptions(t *testing.T) {
 		require.ErrorContains(t, options.Validate(), "invalid address")
 	})
 
-	t.Run("ordinary_mode_rejects_duplicate_family_and_mapped_ipv6", func(t *testing.T) {
+	t.Run("static_mode_default_and_explicit_allows_multiple_prefixes_per_family", func(t *testing.T) {
+		for _, cfg := range []string{
+			`{"address":["10.80.1.8/24","10.80.1.9/24"]}`,
+			`{"address":["fd00::8/64","fd00::9/64"],"address_mode":"static"}`,
+		} {
+			var options MASQUEClientEndpointOptions
+			require.NoError(t, json.UnmarshalContext(t.Context(), []byte(cfg), &options), cfg)
+			require.NoError(t, options.Validate(), cfg)
+		}
+	})
+
+	t.Run("request_mode_rejects_duplicate_family_and_mapped_ipv6", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			cfg  string
 			want string
 		}{
-			{"duplicate_ipv4", `{"address":["10.80.1.8/24","10.80.1.9/24"]}`, "multiple IPv4"},
-			{"duplicate_ipv6", `{"address":["fd00::8/64","fd00::9/64"]}`, "multiple IPv6"},
-			{"ipv4_mapped_ipv6", `{"address":"::ffff:10.80.1.8/120"}`, "invalid address"},
+			{"duplicate_ipv4", `{"address":["10.80.1.8/24","10.80.1.9/24"],"address_mode":"request"}`, "multiple IPv4"},
+			{"duplicate_ipv6", `{"address":["fd00::8/64","fd00::9/64"],"address_mode":"request"}`, "multiple IPv6"},
+			{"ipv4_mapped_ipv6", `{"address":"::ffff:10.80.1.8/120","address_mode":"request"}`, "invalid address"},
+			{"unknown_address_mode", `{"address":"10.80.1.8/24","address_mode":"auto"}`, "unknown address_mode"},
+			{"address_mode_without_address", `{"address_mode":"request"}`, "address_mode requires address"},
+			{"address_mode_with_empty_address", `{"address":[],"address_mode":"static"}`, "address_mode requires address"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var options MASQUEClientEndpointOptions
@@ -308,6 +322,13 @@ func TestMASQUEClientWARPOptionsValidation(t *testing.T) {
 		{"version_1", `{"version":1,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "HTTP version 2 or 3"},
 		{"username", `{"username":"u","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "username or password"},
 		{"password", `{"password":"p","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "username or password"},
+		{"protocol", `{"protocol":"cf-connect-ip","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "protocol"},
+		{"http2_connect_mode_plain", `{"http2_connect_mode":"plain","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "http2_connect_mode"},
+		{"http2_connect_mode_extended", `{"http2_connect_mode":"extended","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "http2_connect_mode"},
+		{"capsule_include_context_id_false", `{"capsule_include_context_id":false,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "capsule_include_context_id"},
+		{"capsule_include_context_id_true", `{"capsule_include_context_id":true,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "capsule_include_context_id"},
+		{"address_mode_static", `{"address_mode":"static","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "address_mode"},
+		{"address_mode_request", `{"address_mode":"request","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "address_mode"},
 		{"h2_advertise_routes", `{"version":2,"address":"172.16.0.2/32","advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "advertise_routes"},
 		{"apple_engine", `{"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"apple"}}`, "go TLS engine"},
 		{"windows_engine", `{"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"windows"}}`, "go TLS engine"},
@@ -349,6 +370,8 @@ func TestMASQUEClientWARPSchemaParity(t *testing.T) {
 		{"rfc_default", `{"server":"127.0.0.1","server_port":443}`},
 		{"rfc_empty_address", `{"server":"127.0.0.1","server_port":443,"address":[]}`},
 		{"rfc_static_address", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24"}`},
+		{"rfc_static_address_explicit_static", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24","address_mode":"static"}`},
+		{"rfc_static_address_explicit_request", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24","address_mode":"request"}`},
 		{"warp_h3_peer_pub", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"warp_h3_explicit_go_engine", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"go"}}`},
 		{"warp_h3_routes", `{"server":"162.159.198.1","server_port":443,"version":3,"address":["172.16.0.2/32","2606:4700:110::2/128"],"advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
@@ -383,6 +406,14 @@ func TestMASQUEClientWARPSchemaParity(t *testing.T) {
 		{"unknown_warp_field", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","tls":{"insecure":true},"warp":{"enabled":true,"private_key":"k","peer_publickey":"p"}}`},
 		{"version_1", `{"server":"162.159.198.1","server_port":443,"version":1,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"username", `{"server":"162.159.198.1","server_port":443,"username":"u","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"protocol", `{"server":"162.159.198.1","server_port":443,"protocol":"cf-connect-ip","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"http2_connect_mode", `{"server":"162.159.198.1","server_port":443,"http2_connect_mode":"plain","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"capsule_include_context_id_false", `{"server":"162.159.198.1","server_port":443,"capsule_include_context_id":false,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"capsule_include_context_id_true", `{"server":"162.159.198.1","server_port":443,"capsule_include_context_id":true,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"warp_address_mode_static", `{"server":"162.159.198.1","server_port":443,"address_mode":"static","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"warp_address_mode_request", `{"server":"162.159.198.1","server_port":443,"address_mode":"request","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"address_mode_without_address", `{"server":"127.0.0.1","server_port":443,"address_mode":"request"}`},
+		{"address_mode_with_empty_address", `{"server":"127.0.0.1","server_port":443,"address":[],"address_mode":"static"}`},
 		{"h2_advertise_routes", `{"server":"162.159.198.2","server_port":443,"version":2,"address":"172.16.0.2/32","advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"apple_engine", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"apple"}}`},
 		{"reality", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"reality":{"enabled":true}}}`},
@@ -443,6 +474,10 @@ func evalTestSchema(root, node map[string]any, value any) bool {
 		case "integer":
 			f, ok := value.(float64)
 			if !ok || f != float64(int64(f)) {
+				return false
+			}
+		case "null":
+			if value != nil {
 				return false
 			}
 		}

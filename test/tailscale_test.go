@@ -10,6 +10,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/tailscale"
+	"github.com/sagernet/sing/service"
 
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,7 @@ import (
 func TestTailscaleTCPCongestionControl(t *testing.T) {
 	for _, algorithm := range []option.TCPCongestionControl{"", "reno", "cubic", "bbr"} {
 		t.Run(string(algorithm), func(t *testing.T) {
-			ctx, cancel := context.WithCancel(globalCtx)
+			ctx, cancel := context.WithCancel(service.ExtendContext(globalCtx))
 			defer cancel()
 			instance, err := box.New(box.Options{
 				Context: ctx,

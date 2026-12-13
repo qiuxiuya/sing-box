@@ -374,6 +374,13 @@ func assertWARPH2ConnectHeaders(t *testing.T, obs observedH2Request) {
 	require.True(t, obs.hasCert)
 }
 
+func mustWARPTunnelRequest(t *testing.T) *ClientTunnelRequest {
+	t.Helper()
+	request, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
+	return request
+}
+
 func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 	serverCert, serverPubHash := generateTestWARPCert(t)
 	clientCert, _ := generateTestWARPCert(t)
@@ -387,7 +394,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 		defer cancel()
 
-		stream, err := client.OpenTunnel(ctx, "cf-connect-ip", "/")
+		stream, err := client.OpenTunnel(ctx, mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 := stream.(DatagramStream)
 		require.False(t, isH3, "expected WARP HTTP/2 fallback stream")
@@ -405,7 +412,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 		// During http3Broken backoff, next OpenTunnel skips UDP completely and succeeds immediately on H2.
 		fix.udpBlackhole.Store(false)
 		udpBefore := fix.udpAccepts.Load()
-		stream2, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream2, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 = stream2.(DatagramStream)
 		require.False(t, isH3)
@@ -414,7 +421,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 
 		// Expiring backoff probes H3 again and clears http3Broken upon success.
 		client.http3Broken.Store(time.Now().Add(-time.Second).UnixNano())
-		stream3, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream3, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 = stream3.(DatagramStream)
 		require.True(t, isH3, "expected H3 recovery after backoff expiry")
@@ -431,7 +438,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{
 				ALPN: []string{"h3", "h2"},
 			}, false)
-			stream, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+			stream, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 			require.NoError(t, err)
 			_, isH3 := stream.(DatagramStream)
 			require.False(t, isH3)
@@ -452,7 +459,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{
 				ALPN: []string{"h2"},
 			}, false)
-			stream, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+			stream, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 			require.NoError(t, err)
 			_, isH3 := stream.(DatagramStream)
 			require.False(t, isH3)
@@ -473,7 +480,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{
 				ALPN: []string{"h3"},
 			}, false)
-			stream, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+			stream, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 			require.NoError(t, err)
 			require.NoError(t, stream.Close())
 
@@ -489,7 +496,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 		fix.h3Mode.Store(1) // omit SETTINGS_H3_DATAGRAM
 
 		client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{}, false)
-		stream, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 := stream.(DatagramStream)
 		require.False(t, isH3)
@@ -499,7 +506,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 		// Once H3 server enables datagrams and ResetConnections clears backoff, H3 recovers.
 		fix.h3Mode.Store(0)
 		client.ResetConnections()
-		stream2, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream2, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 = stream2.(DatagramStream)
 		require.True(t, isH3)
@@ -513,7 +520,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{}, true)
 			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 			defer cancel()
-			_, err := client.OpenTunnel(ctx, "cf-connect-ip", "/")
+			_, err := client.OpenTunnel(ctx, mustWARPTunnelRequest(t))
 			require.Error(t, err)
 			require.Zero(t, fix.tcpAccepts.Load())
 		})
@@ -525,7 +532,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 				client := newTestWARPClient(t, fix.addr, wrongPubHash, clientCert, option.OutboundTLSOptions{
 					Insecure: insecure,
 				}, false)
-				_, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+				_, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 				require.ErrorContains(t, err, "unrecognized peer certificate")
 				require.Zero(t, fix.tcpAccepts.Load(), "wrong SPKI pin (insecure=%v) must not fall back to H2", insecure)
 				require.Zero(t, client.http3Broken.Load())
@@ -536,7 +543,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			fix := startDualProtocolWARPFixture(t, serverCert)
 			fix.h3Mode.Store(3) // 403
 			client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{}, false)
-			_, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+			_, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 			require.Error(t, err)
 			require.Zero(t, fix.tcpAccepts.Load())
 			require.Zero(t, client.http3Broken.Load())
@@ -554,7 +561,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 				cancel2()
 			}()
-			_, err := client.OpenTunnel(ctx2, "cf-connect-ip", "/")
+			_, err := client.OpenTunnel(ctx2, mustWARPTunnelRequest(t))
 			require.ErrorIs(t, err, context.Canceled)
 			require.Zero(t, fix.tcpAccepts.Load())
 			_ = ctx
@@ -590,7 +597,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 				fix.h3Mode.Store(1)
 				fix.h2Mode.Store(mode.h2Mode)
 				client := newTestWARPClient(t, fix.addr, serverPubHash, clientCert, option.OutboundTLSOptions{}, false)
-				_, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+				_, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 				require.Error(t, err)
 				require.Zero(t, fix.h1Requests.Load(), "WARP must never fall back to HTTP/1")
 			})
@@ -699,7 +706,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 			return nil, &quic.TransportError{ErrorCode: quic.ProtocolViolation, Remote: true}
 		}
 
-		stream, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 := stream.(DatagramStream)
 		require.False(t, isH3)
@@ -761,7 +768,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 		defer cancel()
 
 		// First open exhausts H3 fallback budget waiting for SETTINGS on conn 1 -> evicts conn 1 and falls back to H2.
-		stream1, err := client.OpenTunnel(ctx, "cf-connect-ip", "/")
+		stream1, err := client.OpenTunnel(ctx, mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 := stream1.(DatagramStream)
 		require.False(t, isH3)
@@ -770,7 +777,7 @@ func TestWARPSameEndpointHTTP3ToHTTP2Fallback(t *testing.T) {
 
 		// After backoff expires, next open MUST dial a fresh QUIC conn 2 (not reuse stalled conn 1) and succeed on H3.
 		client.http3Broken.Store(time.Now().Add(-time.Second).UnixNano())
-		stream2, err := client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+		stream2, err := client.OpenTunnel(t.Context(), mustWARPTunnelRequest(t))
 		require.NoError(t, err)
 		_, isH3 = stream2.(DatagramStream)
 		require.True(t, isH3, "expected fresh QUIC conn 2 to succeed on H3 after stalled conn 1 was evicted")

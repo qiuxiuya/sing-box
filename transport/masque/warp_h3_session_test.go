@@ -102,6 +102,21 @@ func TestWARPHTTP3SessionDatagramsAndOptionalAdvertiseRoutes(t *testing.T) {
 		respFrame = append(respFrame, respBlock...)
 		_, _ = reqStream.Write(respFrame)
 
+		// Send malformed ADDRESS_ASSIGN and ADDRESS_REQUEST capsules inside an HTTP/3 DATA frame;
+		// WARP H3 must discard them without tearing down the session.
+		var ignoredCaps []byte
+		assignCap := newCapsule(capsuleTypeAddressAssign, []byte{0xff, 0xee, 0xdd})
+		ignoredCaps = append(ignoredCaps, assignCap.Bytes()...)
+		assignCap.Release()
+		reqCap := newCapsule(capsuleTypeAddressRequest, []byte{0xaa, 0xbb})
+		ignoredCaps = append(ignoredCaps, reqCap.Bytes()...)
+		reqCap.Release()
+		var dataFrame []byte
+		dataFrame = appendVarintBytes(dataFrame, 0x00) // HTTP/3 DATA frame
+		dataFrame = appendVarintBytes(dataFrame, uint64(len(ignoredCaps)))
+		dataFrame = append(dataFrame, ignoredCaps...)
+		_, _ = reqStream.Write(dataFrame)
+
 		// Send inbound IPv4 HTTP/3 DATAGRAM (quarter stream ID + context ID 0 + IP packet).
 		var dgram []byte
 		dgram = appendVarintBytes(dgram, uint64(reqStream.StreamID()/4))
@@ -182,7 +197,7 @@ func TestWARPHTTP3SessionDatagramsAndOptionalAdvertiseRoutes(t *testing.T) {
 		Logger:          logger.NOP(),
 		HTTPClient:      httpClient,
 		Mode:            ModeWARPHTTP3,
-		StaticAddresses: []netip.Prefix{staticV4, staticV6},
+		Address:         []netip.Prefix{staticV4, staticV6},
 		AdvertiseRoutes: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16")},
 		Handler:         &testClientHandler{inboundCh: inboundCh},
 	})

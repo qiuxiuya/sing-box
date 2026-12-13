@@ -426,9 +426,11 @@ func TestWARPHTTP3WireSettingsHeadersCIDAndCongestionBypass(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	tunnel, err := client.OpenTunnel(ctx, "cf-connect-ip", "/")
+	tunnel, err := client.OpenTunnel(ctx, warpReq)
 	require.NoError(t, err)
 	defer tunnel.Close()
 
@@ -491,9 +493,11 @@ func TestWARPHTTP3RejectsMissingDatagramSetting(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = client.OpenTunnel(ctx, "cf-connect-ip", "/")
+	_, err = client.OpenTunnel(ctx, warpReq)
 	require.ErrorContains(t, err, "datagrams")
 }
 
@@ -509,10 +513,6 @@ func TestWARPHTTP3ErrorClassificationAndRetryPredicate(t *testing.T) {
 	require.ErrorIs(t, wrapped, accessDeniedErr)
 	// Must remain a non-fallback TLS error after wrapHTTP3Error.
 	require.NotErrorIs(t, wrapHTTP3Error(wrapped), ErrHTTP3Unavailable)
-
-	require.True(t, isIPTunnelProtocol("connect-ip"))
-	require.True(t, isIPTunnelProtocol("cf-connect-ip"))
-	require.False(t, isIPTunnelProtocol("connect-udp"))
 }
 
 func TestWARPHTTP3ProtocolViolationRetriesOnceOnFreshConnection(t *testing.T) {
@@ -566,9 +566,11 @@ func TestWARPHTTP3ProtocolViolationRetriesOnceOnFreshConnection(t *testing.T) {
 				return stream.ReadResponse()
 			}
 
+			warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			tunnel, err := client.OpenTunnel(ctx, "cf-connect-ip", "/")
+			tunnel, err := client.OpenTunnel(ctx, warpReq)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -617,15 +619,17 @@ func TestWARPHTTP3DiscardsConnWithoutDatagramsAndRecoversOnNextDial(t *testing.T
 	require.NoError(t, err)
 	defer client.Close()
 
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
 	ctx1, cancel1 := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel1()
-	_, err = client.OpenTunnel(ctx1, "cf-connect-ip", "/")
+	_, err = client.OpenTunnel(ctx1, warpReq)
 	require.ErrorContains(t, err, "does not support HTTP/3 datagrams")
 	require.Equal(t, int32(1), connCount.Load())
 
 	ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel2()
-	tunnel, err := client.OpenTunnel(ctx2, "cf-connect-ip", "/")
+	tunnel, err := client.OpenTunnel(ctx2, warpReq)
 	require.NoError(t, err)
 	require.NoError(t, tunnel.Close())
 	require.Equal(t, int32(2), connCount.Load())

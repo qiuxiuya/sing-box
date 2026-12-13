@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +26,7 @@ func TestClientWaitReadyBeforeStartAndOnSuspend(t *testing.T) {
 		Context:         t.Context(),
 		Logger:          log.NewNOPFactory().Logger(),
 		Mode:            ModeDefault,
-		StaticAddresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
+		Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
 		Handler:         coldStartTestHandler{},
 	})
 	require.NoError(t, err)
@@ -56,4 +58,74 @@ func TestClientWaitReadyBeforeStartAndOnSuspend(t *testing.T) {
 	client.notifyStateLocked()
 	client.access.Unlock()
 	require.ErrorIs(t, client.WaitReady(waitCtx), net.ErrClosed)
+}
+
+func TestClientReadyStateAtomicAcrossFirstPublish(t *testing.T) {
+	prefix := netip.MustParsePrefix("10.0.0.2/32")
+	for range 200 {
+		client, err := NewClient(ClientOptions{
+			Context: t.Context(),
+			Logger:  log.NewNOPFactory().Logger(),
+			Mode:    ModeDefault,
+			Address: []netip.Prefix{prefix},
+			Handler: coldStartTestHandler{},
+		})
+		require.NoError(t, err)
+
+		serverPipe, clientPipe := net.Pipe()
+		sess := &clientSession{client: client}
+		sess.session = newSession(t.Context(), clientPipe, sess, func() int { return 0 })
+		client.access.Lock()
+		client.started = true
+		client.current = sess
+		client.access.Unlock()
+
+		ready, everReady := client.ReadyState()
+		require.False(t, ready)
+		require.False(t, everReady)
+
+		// Concurrently publish first ready state while readers call ReadyState():
+		// a reader must NEVER observe (ready=false, everReady=true) while the first
+		// session is still live.
+		var (
+			wg        sync.WaitGroup
+			sawRace   atomic.Bool
+			updateErr error
+		)
+		start := make(chan struct{})
+		for range 4 {
+			wg.Go(func() {
+				<-start
+				for range 50 {
+					r, er := client.ReadyState()
+					if !r && er {
+						sawRace.Store(true)
+					}
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			updateErr = sess.updateConfiguration(Configuration{Address: []netip.Prefix{prefix}})
+		})
+		close(start)
+		wg.Wait()
+		require.NoError(t, updateErr)
+		require.False(t, sawRace.Load(), "must not observe everReady=true with ready=false during live first publish")
+
+		ready, everReady = client.ReadyState()
+		require.True(t, ready)
+		require.True(t, everReady)
+
+		// After the active session drops, ReadyState reports (false, true) for fast-fail.
+		client.access.Lock()
+		client.current = nil
+		client.access.Unlock()
+		ready, everReady = client.ReadyState()
+		require.False(t, ready)
+		require.True(t, everReady)
+
+		_ = clientPipe.Close()
+		_ = serverPipe.Close()
+	}
 }

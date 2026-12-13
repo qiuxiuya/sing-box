@@ -282,10 +282,6 @@ func wrapWARPQUICAuthError(err error) error {
 	return wrapWARPAuthError(err)
 }
 
-func isIPTunnelProtocol(protocol string) bool {
-	return protocol == "connect-ip" || protocol == "cf-connect-ip"
-}
-
 // openStream sends the request after opening a request stream (and waiting for the
 // peer's SETTINGS when extendedConnect is set). Unless fastOpen is set, it also
 // waits for a successful response; with fastOpen the caller reads it.
@@ -385,7 +381,7 @@ func (c *http3ClientImpl) DialContext(ctx context.Context, destination M.Socksad
 	}, nil
 }
 
-func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest) (DatagramStream, error) {
+func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (DatagramStream, error) {
 	requestURL := *request.url
 	requestURL.Scheme = "https"
 	requestURL.Host = c.authority
@@ -405,7 +401,7 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest)
 	datagramStream := &http3RequestDatagramStream{
 		stream:             stream,
 		datagramsEnabled:   conn.Settings().EnableDatagrams,
-		bypassIPCongestion: c.congestionControl == option.H3CongestionNone && isIPTunnelProtocol(request.protocol),
+		bypassIPCongestion: c.congestionControl == option.H3CongestionNone && request.protocol != connectUDPProtocol,
 		onClose:            sync.OnceFunc(func() { c.release(conn, keepSession) }),
 	}
 	if request.fastOpen {

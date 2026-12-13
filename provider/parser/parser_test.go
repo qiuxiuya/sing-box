@@ -243,9 +243,22 @@ func TestOverrideEndpoints(t *testing.T) {
 				},
 			},
 			{
+				Type: C.TypeIKEv2Client,
+				Tag:  "ikev2",
+				Options: &option.IKEv2ClientEndpointOptions{
+					DialerOptions: dialer,
+					OnDemand:      initialOnDemand,
+				},
+			},
+			{
 				Type:    C.TypeMASQUEServer,
 				Tag:     "masque-srv",
 				Options: &option.MASQUEServerEndpointOptions{},
+			},
+			{
+				Type:    C.TypeIKEv2Server,
+				Tag:     "ikev2-srv",
+				Options: &option.IKEv2ServerEndpointOptions{},
 			},
 		}
 	}
@@ -262,6 +275,8 @@ func TestOverrideEndpoints(t *testing.T) {
 		case *option.OpenVPNClientEndpointOptions:
 			return opts.DialerOptions, opts.OnDemand
 		case *option.OpenConnectEndpointOptions:
+			return opts.DialerOptions, opts.OnDemand
+		case *option.IKEv2ClientEndpointOptions:
 			return opts.DialerOptions, opts.OnDemand
 		default:
 			t.Fatalf("unexpected endpoint options type %T", ep.Options)
@@ -321,18 +336,19 @@ func TestOverrideEndpoints(t *testing.T) {
 				newEndpoints(tc.initialOnDemand),
 				tc.overrideDialer,
 				tc.overrideEP,
-				[]string{"upstream", "wg", "ts", "masque", "ovpn", "oc", "masque-srv"},
+				[]string{"upstream", "wg", "ts", "masque", "ovpn", "oc", "ikev2", "masque-srv", "ikev2-srv"},
 				"sub",
 			)
-			require.Len(t, eps, 6)
-			for _, ep := range eps[:5] {
+			require.Len(t, eps, 8)
+			for _, ep := range eps[:6] {
 				dialerOpts, onDemand := extract(t, ep)
 				require.Equal(t, tc.wantOnDemand, onDemand, ep.Type)
 				require.Equal(t, "sub/upstream", dialerOpts.Detour, ep.Type)
 				require.Equal(t, tc.wantBindIface, dialerOpts.BindInterface, ep.Type)
 				require.True(t, dialerOpts.ReuseAddr, ep.Type)
 			}
-			require.Equal(t, &option.MASQUEServerEndpointOptions{}, eps[5].Options)
+			require.Equal(t, &option.MASQUEServerEndpointOptions{}, eps[6].Options)
+			require.Equal(t, &option.IKEv2ServerEndpointOptions{}, eps[7].Options)
 		})
 	}
 }

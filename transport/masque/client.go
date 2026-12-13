@@ -2,6 +2,8 @@ package masque
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -24,6 +26,9 @@ const (
 
 	warpUpgradeToken = "cf-connect-ip"
 	warpDefaultPath  = "/"
+
+	AddressModeStatic  = "static"
+	AddressModeRequest = "request"
 )
 
 type Mode uint8
@@ -55,29 +60,35 @@ type ClientHandler interface {
 }
 
 type ClientOptions struct {
-	Context         context.Context
-	Logger          logger.ContextLogger
-	HTTPClient      *transportHTTP.Client
-	Mode            Mode
-	Path            string
-	StaticAddresses []netip.Prefix
-	AdvertiseRoutes []netip.Prefix
-	Handler         ClientHandler
+	Context              context.Context
+	Logger               logger.ContextLogger
+	HTTPClient           *transportHTTP.Client
+	Mode                 Mode
+	Protocol             string
+	Path                 string
+	HTTP2ConnectMode     string
+	OmitCapsuleContextID bool
+	Address              []netip.Prefix
+	AddressMode          string
+	AdvertiseRoutes      []netip.Prefix
+	Handler              ClientHandler
 }
 
 type Client struct {
-	ctx                context.Context
-	cancel             context.CancelFunc
-	logger             logger.ContextLogger
-	httpClient         *transportHTTP.Client
-	mode               Mode
-	template           *Template
-	staticAddresses    []netip.Prefix
-	advertiseRoutes    []AddressRange
-	handler            ClientHandler
-	access             sync.Mutex
-	dialCancel         context.CancelFunc
-	current            *clientSession
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	logger                logger.ContextLogger
+	httpClient            *transportHTTP.Client
+	mode                  Mode
+	request               *transportHTTP.ClientTunnelRequest
+	omitCapsuleContextID  bool
+	staticAddresses       []netip.Prefix
+	addressMode           string
+	advertiseRoutes       []AddressRange
+	handler               ClientHandler
+	access                sync.Mutex
+	dialCancel            context.CancelFunc
+	current               *clientSession
 	suspended             bool
 	restarting            bool
 	resetting             int
@@ -92,28 +103,72 @@ type Client struct {
 	negotiationTimeout    time.Duration
 }
 
-type requestedStaticAddress struct {
-	requestID   uint64
-	localPrefix netip.Prefix
-	confirmed   bool
+type negotiationPhase uint8
+
+const (
+	negotiationCollecting negotiationPhase = iota
+	negotiationApplying
+	negotiationLive
+	negotiationFailed
+)
+
+type addressRequestState struct {
+	configured      netip.Prefix
+	isIPv4          bool
+	primaryID       uint64
+	pendingID       uint64
+	primaryAnswered bool
+	primaryRejected bool
+	fallbackSent    bool
+	rejectedAll     bool
+	candidates      []netip.Prefix
+}
+
+type clientAddressSnapshot struct {
+	configuration Configuration
+	assigned      []netip.Prefix
+	advertised    []AddressRange
+	activeIPv4    bool
+	activeIPv6    bool
+	generation    uint64
+}
+
+func (s *clientAddressSnapshot) allowsFamily(address netip.Addr) bool {
+	if address.Is4() {
+		return s.activeIPv4
+	}
+	return s.activeIPv6
+}
+
+func (s *clientAddressSnapshot) allowsPacketAddress(address netip.Addr) bool {
+	return prefixesContain(s.assigned, address) || rangesContain(s.advertised, address)
 }
 
 type clientSession struct {
 	*session
-	client           *Client
-	pureStatic       bool
-	requestedStatic  bool
-	allowIPv4        bool
-	allowIPv6        bool
-	access           sync.Mutex
-	requested        []requestedStaticAddress
-	allConfirmed     bool
-	routesSent       bool
-	negotiationTimer *time.Timer
-	negotiationDone  bool
-	configuration    Configuration
-	ready            bool
-	established      bool
+	client             *Client
+	pureStatic         bool
+	requestMode        bool
+	allowIPv4          bool
+	allowIPv6          bool
+	controlAccess      sync.Mutex
+	access             sync.Mutex
+	requested          []addressRequestState
+	nextRequestID      uint64
+	phase              negotiationPhase
+	negotiationStop    chan struct{}
+	negotiationDoneCh  chan struct{}
+	negotiationStopped bool
+	pendingRoutes      []AddressRange
+	routesAdvertised   bool
+	advertisedRoutes   []AddressRange
+	routesEverSent     bool
+	snapshot           *clientAddressSnapshot
+	generation         uint64
+	recentRejection    bool
+	configuration      Configuration
+	ready              bool
+	established        bool
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -125,18 +180,45 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if options.Mode.isWARP() && len(options.StaticAddresses) == 0 {
-		return nil, E.New("WARP mode requires static addresses")
+	switch options.AddressMode {
+	case "", AddressModeStatic, AddressModeRequest:
+	default:
+		return nil, E.New("unknown address mode: ", options.AddressMode)
 	}
-	if options.Mode == ModeWARPHTTP2 && len(options.AdvertiseRoutes) > 0 {
-		return nil, E.New("WARP HTTP/2 does not support advertise_routes")
+	if options.AddressMode != "" && len(options.Address) == 0 {
+		return nil, E.New("address mode requires static addresses")
 	}
+	if options.Mode.isWARP() {
+		if options.Protocol != "" {
+			return nil, E.New("WARP mode does not support custom protocol")
+		}
+		if options.HTTP2ConnectMode != "" {
+			return nil, E.New("WARP mode does not support http2_connect_mode")
+		}
+		if options.OmitCapsuleContextID {
+			return nil, E.New("WARP mode does not support capsule_include_context_id")
+		}
+		if options.AddressMode != "" {
+			return nil, E.New("WARP mode does not support address_mode")
+		}
+		if len(options.Address) == 0 {
+			return nil, E.New("WARP mode requires static addresses")
+		}
+		if options.Mode == ModeWARPHTTP2 && len(options.AdvertiseRoutes) > 0 {
+			return nil, E.New("WARP HTTP/2 does not support advertise_routes")
+		}
+		options.Protocol = warpUpgradeToken
+		options.HTTP2ConnectMode = "plain"
+	} else if options.Protocol == "" {
+		options.Protocol = upgradeToken
+	}
+	requestedStaticMode := options.Mode == ModeDefault && len(options.Address) > 0 && options.AddressMode == AddressModeRequest
 	var hasStaticV4, hasStaticV6 bool
-	for _, prefix := range options.StaticAddresses {
+	for _, prefix := range options.Address {
 		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
 			return nil, E.New("invalid static address: ", prefix)
 		}
-		if options.Mode == ModeDefault {
+		if requestedStaticMode {
 			if prefix.Addr().Is4In6() {
 				return nil, E.New("invalid static address: ", prefix)
 			}
@@ -153,22 +235,28 @@ func NewClient(options ClientOptions) (*Client, error) {
 			}
 		}
 	}
+	request, err := transportHTTP.NewClientTunnelRequest(options.Protocol, template.Expand(), options.HTTP2ConnectMode)
+	if err != nil {
+		return nil, err
+	}
 	advertiseRoutes, err := RangesFromPrefixes(options.AdvertiseRoutes, 0)
 	if err != nil {
 		return nil, E.Cause(err, "build advertised routes")
 	}
 	ctx, cancel := context.WithCancel(options.Context)
 	return &Client{
-		ctx:             ctx,
-		cancel:          cancel,
-		logger:          options.Logger,
-		httpClient:      options.HTTPClient,
-		mode:            options.Mode,
-		template:        template,
-		staticAddresses: slices.Clone(options.StaticAddresses),
-		advertiseRoutes: advertiseRoutes,
-		handler:         options.Handler,
-		stateUpdated:    make(chan struct{}),
+		ctx:                  ctx,
+		cancel:               cancel,
+		logger:               options.Logger,
+		httpClient:           options.HTTPClient,
+		mode:                 options.Mode,
+		request:              request,
+		omitCapsuleContextID: options.OmitCapsuleContextID,
+		staticAddresses:      slices.Clone(options.Address),
+		addressMode:          options.AddressMode,
+		advertiseRoutes:      advertiseRoutes,
+		handler:              options.Handler,
+		stateUpdated:         make(chan struct{}),
 	}, nil
 }
 
@@ -278,12 +366,8 @@ func (c *Client) connect() (bool, error) {
 	c.dialCancel = cancelAttempt
 	c.access.Unlock()
 
-	protocol := upgradeToken
-	if c.mode.isWARP() {
-		protocol = warpUpgradeToken
-	}
 	dialCtx, cancelDial := context.WithTimeout(attemptCtx, C.TCPTimeout)
-	stream, err := c.httpClient.OpenTunnel(dialCtx, protocol, c.template.Expand())
+	stream, err := c.httpClient.OpenTunnel(dialCtx, c.request)
 	cancelDial()
 	cancelAttempt()
 	if err == nil && c.beforeRegisterSession != nil {
@@ -302,65 +386,79 @@ func (c *Client) connect() (bool, error) {
 		return false, nil
 	}
 	_, usingHTTP3 := stream.(transportHTTP.DatagramStream)
-	pureStaticMode := c.mode.isWARP()
-	warpHTTP2Session := pureStaticMode && !usingHTTP3
-	requestedStaticMode := c.mode == ModeDefault && len(c.staticAddresses) > 0
+	warpMode := c.mode.isWARP()
+	warpHTTP2Session := warpMode && !usingHTTP3
+	requestMode := !warpMode && len(c.staticAddresses) > 0 && c.addressMode == AddressModeRequest
+	pureStaticMode := warpMode || (len(c.staticAddresses) > 0 && !requestMode)
 	current := &clientSession{
-		client:          c,
-		pureStatic:      pureStaticMode,
-		requestedStatic: requestedStaticMode,
+		client:        c,
+		pureStatic:    pureStaticMode,
+		requestMode:   requestMode,
+		nextRequestID: 3,
 	}
 	var staticRequests []AssignedAddress
-	switch {
-	case pureStaticMode:
-		current.configuration.Address = slices.Clone(c.staticAddresses)
-	case requestedStaticMode:
-		current.requested = make([]requestedStaticAddress, 0, len(c.staticAddresses))
+	if requestMode {
+		current.requested = make([]addressRequestState, 0, len(c.staticAddresses))
 		staticRequests = make([]AssignedAddress, 0, len(c.staticAddresses))
 		for _, prefix := range c.staticAddresses {
 			var requestID uint64
-			if prefix.Addr().Is4() {
+			isIPv4 := prefix.Addr().Is4()
+			if isIPv4 {
 				requestID = 1
 				current.allowIPv4 = true
 			} else {
 				requestID = 2
 				current.allowIPv6 = true
 			}
-			current.requested = append(current.requested, requestedStaticAddress{
-				requestID:   requestID,
-				localPrefix: prefix,
+			current.requested = append(current.requested, addressRequestState{
+				configured: prefix,
+				isIPv4:     isIPv4,
+				primaryID:  requestID,
+				pendingID:  requestID,
 			})
 			staticRequests = append(staticRequests, AssignedAddress{
 				RequestID: requestID,
 				Prefix:    netip.PrefixFrom(prefix.Addr(), prefix.Addr().BitLen()),
 			})
 		}
+		current.negotiationStop = make(chan struct{})
+		current.negotiationDoneCh = make(chan struct{})
 	}
 	current.session = newSession(c.ctx, stream, current, c.handler.FrontHeadroom, sessionOptions{
-		ignoreAddressCapsules:  pureStaticMode,
-		rawDatagramCapsules:    warpHTTP2Session,
+		omitCapsuleContextID:   c.omitCapsuleContextID || warpHTTP2Session,
+		ignoreAddressCapsules:  warpMode,
 		disableControlCapsules: warpHTTP2Session,
 	})
 	c.current = current
 	c.access.Unlock()
 
-	if requestedStaticMode {
+	if requestMode {
 		timeout := c.negotiationTimeout
 		if timeout <= 0 {
 			timeout = staticAddressNegotiationTimeout
 		}
-		current.access.Lock()
-		current.negotiationTimer = time.AfterFunc(timeout, current.onNegotiationTimeout)
-		current.access.Unlock()
-		defer current.stopNegotiationTimer()
+		timer := time.NewTimer(timeout)
+		go func() {
+			defer close(current.negotiationDoneCh)
+			defer timer.Stop()
+			select {
+			case <-current.negotiationStop:
+				return
+			case <-current.ctx.Done():
+				return
+			case <-timer.C:
+				current.onNegotiationTimeout()
+			}
+		}()
+		defer func() {
+			current.stopNegotiationTimer()
+			<-current.negotiationDoneCh
+		}()
 	}
 
 	switch {
 	case pureStaticMode:
-		err = current.updateConfiguration(Configuration{
-			Address: slices.Clone(c.staticAddresses),
-		})
-	case requestedStaticMode:
+	case requestMode:
 		err = current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, staticRequests))
 	default:
 		err = current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
@@ -368,12 +466,15 @@ func (c *Client) connect() (bool, error) {
 			{RequestID: 2, Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128)},
 		}))
 	}
-	if err == nil && !requestedStaticMode && len(c.advertiseRoutes) > 0 {
+	if err == nil && !requestMode && len(c.advertiseRoutes) > 0 {
 		if warpHTTP2Session {
 			c.logger.Warn("WARP HTTP/2 does not support advertise_routes; skipping route advertisement for this session")
 		} else {
 			err = current.writeCapsule(newRouteCapsule(c.advertiseRoutes))
 		}
+	}
+	if err == nil && pureStaticMode {
+		err = current.setAddresses(slices.Clone(c.staticAddresses))
 	}
 	if err != nil {
 		current.cancel(err)
@@ -383,7 +484,8 @@ func (c *Client) connect() (bool, error) {
 	if c.current == current {
 		c.current = nil
 	}
-	if usingHTTP3 && !c.suspended && !c.restarting && !c.attemptInterrupted && c.ctx.Err() == nil {
+	suppressHTTP3Fallback := current.shouldSuppressHTTP3Fallback(err)
+	if usingHTTP3 && !suppressHTTP3Fallback && !c.suspended && !c.restarting && !c.attemptInterrupted && c.ctx.Err() == nil {
 		c.httpClient.ReportTunnelError(err)
 	}
 	c.access.Unlock()
@@ -401,15 +503,21 @@ func (c *Client) activeSession() *clientSession {
 }
 
 func (c *Client) Ready() bool {
+	ready, _ := c.ReadyState()
+	return ready
+}
+
+func (c *Client) ReadyState() (ready bool, everReady bool) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	everReady = c.everReady
 	current := c.current
 	if current == nil || c.suspended || c.restarting || current.ctx.Err() != nil {
-		return false
+		return false, everReady
 	}
 	current.access.Lock()
 	defer current.access.Unlock()
-	return current.ready
+	return current.ready, everReady
 }
 
 func (c *Client) WaitReady(ctx context.Context) error {
@@ -512,11 +620,14 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool)
 		buf.ReleaseMulti(packetBuffers)
 		return nil
 	}
+	if current.requestMode {
+		return c.writeRequestModePacketBuffers(current, packetBuffers, forwarded)
+	}
 	current.access.Lock()
 	configuration := current.configuration
 	ready := current.ready
 	current.access.Unlock()
-	if !ready || (current.requestedStatic && current.ctx.Err() != nil) {
+	if !ready {
 		buf.ReleaseMulti(packetBuffers)
 		return nil
 	}
@@ -526,10 +637,6 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool)
 	for _, packetBuffer := range packetBuffers {
 		_, destination, protocol, valid := packetAddresses(packetBuffer.Bytes())
 		if !valid {
-			packetBuffer.Release()
-			continue
-		}
-		if current.requestedStatic && !current.allowsFamily(destination) {
 			packetBuffer.Release()
 			continue
 		}
@@ -559,8 +666,88 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool)
 	return nil
 }
 
-func (s *clientSession) allowsFamily(address netip.Addr) bool {
-	if !s.requestedStatic {
+func (c *Client) writeRequestModePacketBuffers(current *clientSession, packetBuffers []*buf.Buffer, forwarded bool) error {
+	current.access.Lock()
+	snap := current.snapshot
+	ready := current.ready
+	current.access.Unlock()
+	if !ready || snap == nil || current.ctx.Err() != nil {
+		buf.ReleaseMulti(packetBuffers)
+		return nil
+	}
+	inet4Address, inet6Address := firstAddresses(snap.configuration.Address)
+	var replies []*buf.Buffer
+	routedBuffers := packetBuffers[:0]
+	for _, packetBuffer := range packetBuffers {
+		source, destination, protocol, valid := packetAddresses(packetBuffer.Bytes())
+		if !valid {
+			packetBuffer.Release()
+			continue
+		}
+		if !snap.allowsFamily(destination) || !snap.allowsFamily(source) {
+			packetBuffer.Release()
+			continue
+		}
+		if !snap.allowsPacketAddress(source) {
+			packetBuffer.Release()
+			continue
+		}
+		errorType := tun.ICMPErrorNoRoute
+		routed := !snap.configuration.RoutesAdvertised || RoutesContain(snap.configuration.Routes, destination, protocol)
+		if routed && forwarded && !decrementHopLimit(packetBuffer.Bytes()) {
+			routed = false
+			errorType = tun.ICMPErrorHopLimitExceeded
+		}
+		if !routed {
+			reply, built := buildICMPError(packetBuffer.Bytes(), errorType, inet4Address, inet6Address, 0, c.handler.FrontHeadroom())
+			if built {
+				replies = append(replies, reply)
+			}
+			packetBuffer.Release()
+			continue
+		}
+		routedBuffers = append(routedBuffers, packetBuffer)
+	}
+	sent, err := current.writePacketsFilteredCount(routedBuffers, func(packet []byte) bool {
+		if current.ctx.Err() != nil {
+			return false
+		}
+		source, destination, protocol, valid := packetAddresses(packet)
+		if !valid {
+			return false
+		}
+		current.access.Lock()
+		live := current.ready && current.snapshot != nil && current.snapshot.generation == snap.generation
+		current.access.Unlock()
+		if !live {
+			return false
+		}
+		if !snap.allowsFamily(destination) || !snap.allowsFamily(source) || !snap.allowsPacketAddress(source) {
+			return false
+		}
+		return !snap.configuration.RoutesAdvertised || RoutesContain(snap.configuration.Routes, destination, protocol)
+	})
+	if err != nil {
+		current.cancel(err)
+	} else if sent > 0 {
+		current.access.Lock()
+		current.recentRejection = false
+		current.access.Unlock()
+	}
+	if len(replies) > 0 {
+		return c.handler.WriteInboundBuffers(replies)
+	}
+	return nil
+}
+
+func (s *clientSession) logWarn(args ...any) {
+	if s.client != nil && s.client.logger != nil {
+		s.client.logger.Warn(args...)
+	}
+}
+
+func (s *clientSession) allowsConfiguredFamily(address netip.Addr) bool {
+	if !s.requestMode {
 		return true
 	}
 	if address.Is4() {
@@ -569,42 +756,60 @@ func (s *clientSession) allowsFamily(address netip.Addr) bool {
 	return s.allowIPv6
 }
 
-func (s *clientSession) matchesRequestedAddress(address netip.Addr) bool {
-	for _, prefix := range s.client.staticAddresses {
-		if prefix.Addr() == address {
-			return true
-		}
+func (s *clientSession) shouldSuppressHTTP3Fallback(err error) bool {
+	if !s.requestMode || err == nil {
+		return false
 	}
-	return false
+	s.access.Lock()
+	recentRejection := s.recentRejection
+	s.access.Unlock()
+	if !recentRejection {
+		return false
+	}
+	return errors.Is(err, io.EOF) || isHTTP3NormalStreamClose(err)
 }
 
 func (s *clientSession) stopNegotiationTimer() {
 	s.access.Lock()
-	s.negotiationDone = true
-	timer := s.negotiationTimer
-	s.negotiationTimer = nil
-	s.access.Unlock()
-	if timer != nil {
-		timer.Stop()
+	if !s.negotiationStopped && s.negotiationStop != nil {
+		s.negotiationStopped = true
+		close(s.negotiationStop)
 	}
+	s.access.Unlock()
 }
 
 func (s *clientSession) onNegotiationTimeout() {
+	s.controlAccess.Lock()
+	defer s.controlAccess.Unlock()
+
 	s.access.Lock()
-	if s.negotiationDone {
+	if s.phase != negotiationCollecting || s.ctx.Err() != nil {
 		s.access.Unlock()
 		return
 	}
-	s.negotiationDone = true
-	s.negotiationTimer = nil
-	pending := make([]string, 0, len(s.requested))
+	var (
+		pending  []string
+		assigned []netip.Prefix
+	)
 	for _, req := range s.requested {
-		if !req.confirmed {
-			pending = append(pending, req.localPrefix.Addr().String())
+		if req.pendingID != 0 {
+			pending = append(pending, req.configured.Addr().String())
 		}
+		assigned = append(assigned, req.candidates...)
 	}
+	if len(assigned) == 0 {
+		s.phase = negotiationFailed
+		s.access.Unlock()
+		s.cancel(E.New("timed out waiting for server confirmation of requested address: ", strings.Join(pending, ", ")))
+		return
+	}
+	s.phase = negotiationApplying
 	s.access.Unlock()
-	s.cancel(E.New("timed out waiting for server confirmation of requested address: ", strings.Join(pending, ", ")))
+
+	s.logWarn("timed out waiting for server confirmation of requested address (", strings.Join(pending, ", "), "); falling back to server-assigned ", joinPrefixes(assigned))
+	if err := s.applyRequestedSnapshotLocked(assigned, true); err != nil {
+		s.cancel(err)
+	}
 }
 
 func filterRoutesForFamilies(routes []AddressRange, allowIPv4 bool, allowIPv6 bool) []AddressRange {
@@ -620,104 +825,449 @@ func filterRoutesForFamilies(routes []AddressRange, allowIPv4 bool, allowIPv6 bo
 	return filtered
 }
 
-func (s *clientSession) handleRequestedAddressAssign(addresses []AssignedAddress) error {
-	reqByID := make(map[uint64]int, len(s.requested))
-	for i, req := range s.requested {
-		reqByID[req.requestID] = i
-	}
-	seenInCapsule := make(map[uint64]netip.Prefix, len(s.requested))
-	presentHosts := make(map[netip.Addr]bool, len(addresses))
-
-	fail := func(err error) error {
-		s.access.Lock()
-		s.ready = false
-		s.negotiationDone = true
-		timer := s.negotiationTimer
-		s.negotiationTimer = nil
-		s.access.Unlock()
-		if timer != nil {
-			timer.Stop()
+func convertAssignedPrefix(serverPrefix netip.Prefix, configured []netip.Prefix) (netip.Prefix, bool) {
+	if serverPrefix.IsSingleIP() {
+		addr := serverPrefix.Addr()
+		for _, cfg := range configured {
+			if cfg.Addr() == addr {
+				return cfg, true
+			}
 		}
+		return serverPrefix, false
+	}
+	return netip.PrefixFrom(serverPrefix.Addr().Next(), serverPrefix.Bits()), false
+}
+
+func convertDynamicPrefix(serverPrefix netip.Prefix) netip.Prefix {
+	localAddress := serverPrefix.Addr()
+	if !serverPrefix.IsSingleIP() {
+		localAddress = localAddress.Next()
+	}
+	return netip.PrefixFrom(localAddress, serverPrefix.Bits())
+}
+
+func isValidUsablePrefix(prefix netip.Prefix) bool {
+	if !prefix.IsValid() || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
+		return false
+	}
+	if prefix.IsSingleIP() && prefix.Addr().IsUnspecified() {
+		return false
+	}
+	return true
+}
+
+func joinPrefixes(prefixes []netip.Prefix) string {
+	parts := make([]string, len(prefixes))
+	for i, prefix := range prefixes {
+		parts[i] = prefix.String()
+	}
+	return strings.Join(parts, ", ")
+}
+
+func appendUniquePrefix(dst []netip.Prefix, prefix netip.Prefix) []netip.Prefix {
+	if slices.Contains(dst, prefix) {
+		return dst
+	}
+	return append(dst, prefix)
+}
+
+func sortPrefixesCanonical(prefixes []netip.Prefix) []netip.Prefix {
+	if len(prefixes) <= 1 {
+		return prefixes
+	}
+	out := make([]netip.Prefix, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		if prefix.Addr().Is4() {
+			out = append(out, prefix)
+		}
+	}
+	for _, prefix := range prefixes {
+		if !prefix.Addr().Is4() {
+			out = append(out, prefix)
+		}
+	}
+	return out
+}
+
+func (s *clientSession) handleRequestedAddressAssign(addresses []AssignedAddress) error {
+	s.controlAccess.Lock()
+	s.access.Lock()
+	phase := s.phase
+	if phase == negotiationFailed {
+		s.access.Unlock()
+		s.controlAccess.Unlock()
+		return context.Cause(s.ctx)
+	}
+	if phase == negotiationLive {
+		s.access.Unlock()
+		err := s.handleLiveRequestedAddressAssignLocked(addresses)
+		s.controlAccess.Unlock()
+		return err
+	}
+
+	knownIDs := make(map[uint64]int, len(s.requested)*2)
+	pendingByID := make(map[uint64]int, len(s.requested))
+	for i, req := range s.requested {
+		knownIDs[req.primaryID] = i
+		if req.pendingID != 0 {
+			knownIDs[req.pendingID] = i
+			pendingByID[req.pendingID] = i
+		}
+	}
+
+	seenIDPrefix := make(map[uint64]netip.Prefix, len(addresses))
+	var (
+		hasNonZeroID bool
+		id0V4        []netip.Prefix
+		id0V6        []netip.Prefix
+		pendingReply = make(map[int]netip.Prefix, len(s.requested))
+		pendingRej   = make(map[int]bool, len(s.requested))
+	)
+	for _, entry := range addresses {
+		if entry.RequestID != 0 {
+			hasNonZeroID = true
+			if _, known := knownIDs[entry.RequestID]; known {
+				if prev, dup := seenIDPrefix[entry.RequestID]; dup && prev != entry.Prefix {
+					s.phase = negotiationFailed
+					s.ready = false
+					s.access.Unlock()
+					s.controlAccess.Unlock()
+					s.stopNegotiationTimer()
+					err := E.New("contradictory ADDRESS_ASSIGN for request id ", entry.RequestID, ": ", prev, " vs ", entry.Prefix)
+					s.cancel(err)
+					return err
+				}
+				seenIDPrefix[entry.RequestID] = entry.Prefix
+			}
+			if idx, isPending := pendingByID[entry.RequestID]; isPending {
+				req := s.requested[idx]
+				if isValidUsablePrefix(entry.Prefix) && entry.Prefix.Addr().Is4() == req.isIPv4 {
+					pendingReply[idx] = entry.Prefix
+				} else {
+					pendingRej[idx] = true
+				}
+				continue
+			}
+			continue
+		}
+		if !isValidUsablePrefix(entry.Prefix) || !s.allowsConfiguredFamily(entry.Prefix.Addr()) {
+			continue
+		}
+		if entry.Prefix.Addr().Is4() {
+			id0V4 = appendUniquePrefix(id0V4, entry.Prefix)
+		} else {
+			id0V6 = appendUniquePrefix(id0V6, entry.Prefix)
+		}
+	}
+
+	if len(pendingRej) == 0 && len(pendingReply) > 0 {
+		s.recentRejection = false
+	}
+
+	unsolicitedSnapshot := !hasNonZeroID
+	var (
+		retryRequests []AssignedAddress
+		warnLogs      []string
+	)
+	for i := range s.requested {
+		req := &s.requested[i]
+		familyName := "IPv6"
+		id0Candidates := id0V6
+		if req.isIPv4 {
+			familyName = "IPv4"
+			id0Candidates = id0V4
+		}
+		if replyPrefix, hasReply := pendingReply[i]; hasReply {
+			req.candidates = []netip.Prefix{replyPrefix}
+			req.primaryAnswered = true
+			req.pendingID = 0
+			req.rejectedAll = false
+			if !replyPrefix.IsSingleIP() || replyPrefix.Addr() != req.configured.Addr() {
+				warnLogs = append(warnLogs, "server assigned "+replyPrefix.String()+" instead of requested "+req.configured.Addr().String())
+			}
+			continue
+		}
+		if pendingRej[i] {
+			s.recentRejection = true
+			if !req.primaryAnswered {
+				req.primaryAnswered = true
+				req.primaryRejected = true
+			}
+			if len(id0Candidates) > 0 {
+				req.candidates = slices.Clone(id0Candidates)
+			}
+			if len(req.candidates) > 0 {
+				req.pendingID = 0
+				req.rejectedAll = false
+				warnLogs = append(warnLogs, "server rejected requested address "+req.configured.Addr().String()+"; falling back to server-assigned "+joinPrefixes(req.candidates))
+			} else if !req.fallbackSent {
+				retryID := s.nextRequestID
+				s.nextRequestID++
+				req.pendingID = retryID
+				req.fallbackSent = true
+				unspecified := netip.PrefixFrom(netip.IPv6Unspecified(), 128)
+				if req.isIPv4 {
+					unspecified = netip.PrefixFrom(netip.IPv4Unspecified(), 32)
+				}
+				retryRequests = append(retryRequests, AssignedAddress{
+					RequestID: retryID,
+					Prefix:    unspecified,
+				})
+				warnLogs = append(warnLogs, "server rejected requested address "+req.configured.Addr().String()+" with no fallback assignment; retrying "+familyName+" with wildcard request")
+			} else {
+				req.pendingID = 0
+				req.rejectedAll = true
+				warnLogs = append(warnLogs, "server rejected wildcard fallback address request for "+familyName+" (requested "+req.configured.Addr().String()+")")
+			}
+			continue
+		}
+		if len(id0Candidates) > 0 {
+			req.candidates = slices.Clone(id0Candidates)
+			req.rejectedAll = false
+		} else if unsolicitedSnapshot {
+			req.candidates = nil
+		}
+	}
+
+	if len(retryRequests) > 0 {
+		s.access.Unlock()
+		s.controlAccess.Unlock()
+		for _, msg := range warnLogs {
+			s.logWarn(msg)
+		}
+		return s.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, retryRequests))
+	}
+
+	allSettled := true
+	var (
+		assigned        []netip.Prefix
+		missingFamilies []string
+	)
+	for _, req := range s.requested {
+		if req.pendingID != 0 {
+			allSettled = false
+			break
+		}
+		if len(req.candidates) == 0 {
+			if req.isIPv4 {
+				missingFamilies = append(missingFamilies, "IPv4")
+			} else {
+				missingFamilies = append(missingFamilies, "IPv6")
+			}
+		} else {
+			assigned = append(assigned, req.candidates...)
+		}
+	}
+
+	if !allSettled {
+		s.access.Unlock()
+		s.controlAccess.Unlock()
+		for _, msg := range warnLogs {
+			s.logWarn(msg)
+		}
+		return nil
+	}
+
+	if len(assigned) == 0 {
+		s.phase = negotiationFailed
+		s.ready = false
+		s.access.Unlock()
+		s.controlAccess.Unlock()
+		s.stopNegotiationTimer()
+		for _, msg := range warnLogs {
+			s.logWarn(msg)
+		}
+		err := E.New("server rejected requested addresses and provided no usable fallback address")
 		s.cancel(err)
 		return err
 	}
 
+	s.phase = negotiationApplying
+	s.access.Unlock()
+
+	for _, msg := range warnLogs {
+		s.logWarn(msg)
+	}
+	if len(missingFamilies) > 0 {
+		s.logWarn("no usable server-assigned address for ", strings.Join(missingFamilies, ", "), "; continuing with ", joinPrefixes(assigned))
+	}
+	err := s.applyRequestedSnapshotLocked(assigned, true)
+	s.controlAccess.Unlock()
+	return err
+}
+
+func (s *clientSession) handleLiveRequestedAddressAssignLocked(addresses []AssignedAddress) error {
+	var assigned []netip.Prefix
 	for _, entry := range addresses {
-		if entry.RequestID != 0 {
-			if idx, isOurs := reqByID[entry.RequestID]; isOurs {
-				req := s.requested[idx]
-				expectedAddr := req.localPrefix.Addr()
-				if prev, duplicate := seenInCapsule[entry.RequestID]; duplicate && prev != entry.Prefix {
-					return fail(E.New("contradictory ADDRESS_ASSIGN for request id ", entry.RequestID, ": ", prev, " vs ", entry.Prefix))
-				}
-				seenInCapsule[entry.RequestID] = entry.Prefix
-				if entry.Prefix.IsSingleIP() && entry.Prefix.Addr().IsUnspecified() {
-					return fail(E.New("server rejected requested address ", expectedAddr, " (request id ", entry.RequestID, ")"))
-				}
-				if !entry.Prefix.IsSingleIP() || entry.Prefix.Addr().Is4() != expectedAddr.Is4() || entry.Prefix.Addr() != expectedAddr {
-					return fail(E.New("server assigned ", entry.Prefix, " instead of requested ", netip.PrefixFrom(expectedAddr, expectedAddr.BitLen()), " (request id ", entry.RequestID, ")"))
-				}
-				presentHosts[entry.Prefix.Addr()] = true
-				continue
-			}
+		if entry.RequestID != 0 && entry.Prefix.IsSingleIP() && entry.Prefix.Addr().IsUnspecified() {
+			continue
 		}
-		if entry.Prefix.IsSingleIP() && !entry.Prefix.Addr().IsUnspecified() {
-			presentHosts[entry.Prefix.Addr()] = true
+		if !isValidUsablePrefix(entry.Prefix) || !s.allowsConfiguredFamily(entry.Prefix.Addr()) {
+			continue
+		}
+		assigned = appendUniquePrefix(assigned, entry.Prefix)
+	}
+	assigned = sortPrefixesCanonical(assigned)
+	s.access.Lock()
+	var prevAssigned []netip.Prefix
+	if s.snapshot != nil {
+		prevAssigned = s.snapshot.assigned
+	}
+	s.recentRejection = false
+	s.access.Unlock()
+	if len(assigned) > 0 && !slices.Equal(prevAssigned, assigned) {
+		if len(prevAssigned) == 0 {
+			s.logWarn("server reassigned addresses after withdrawal: ", joinPrefixes(assigned))
+		} else {
+			s.logWarn("server reassigned addresses: ", joinPrefixes(prevAssigned), " -> ", joinPrefixes(assigned))
+		}
+	}
+	return s.applyRequestedSnapshotLocked(assigned, false)
+}
+
+func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, isInitial bool) error {
+	if len(assigned) == 0 {
+		s.client.access.Lock()
+		s.access.Lock()
+		alreadyWithdrawn := !s.ready && (s.snapshot == nil || len(s.snapshot.assigned) == 0)
+		if alreadyWithdrawn {
+			s.access.Unlock()
+			s.client.access.Unlock()
+			return nil
+		}
+		s.generation++
+		s.snapshot = &clientAddressSnapshot{generation: s.generation}
+		s.ready = false
+		needWithdrawRoutes := s.routesEverSent && len(s.advertisedRoutes) > 0
+		if needWithdrawRoutes {
+			s.advertisedRoutes = nil
+		}
+		s.client.notifyStateLocked()
+		s.access.Unlock()
+		s.client.access.Unlock()
+
+		s.logWarn("server withdrew all assigned addresses; waiting for reassignment")
+		if needWithdrawRoutes {
+			return s.writeCapsule(newRouteCapsule(nil))
+		}
+		return nil
+	}
+
+	assigned = sortPrefixesCanonical(assigned)
+	localAddresses := make([]netip.Prefix, 0, len(assigned))
+	var activeIPv4, activeIPv6 bool
+	for _, serverPrefix := range assigned {
+		localPrefix, _ := convertAssignedPrefix(serverPrefix, s.client.staticAddresses)
+		localAddresses = append(localAddresses, localPrefix)
+		if serverPrefix.Addr().Is4() {
+			activeIPv4 = true
+		} else {
+			activeIPv6 = true
 		}
 	}
 
+	desiredAdv := filterRoutesForFamilies(s.client.advertiseRoutes, activeIPv4, activeIPv6)
+	var needSendAdv bool
+	s.client.access.Lock()
 	s.access.Lock()
-	if s.negotiationDone && !s.allConfirmed {
+	effectiveRoutes := filterRoutesForFamilies(s.pendingRoutes, activeIPv4, activeIPv6)
+	routesAdvertised := s.routesAdvertised
+	if len(desiredAdv) > 0 {
+		needSendAdv = !s.routesEverSent || !slices.Equal(s.advertisedRoutes, desiredAdv)
+	} else {
+		needSendAdv = s.routesEverSent && len(s.advertisedRoutes) > 0
+	}
+	if s.ready && s.snapshot != nil &&
+		!needSendAdv &&
+		slices.Equal(s.snapshot.assigned, assigned) &&
+		slices.Equal(s.snapshot.configuration.Address, localAddresses) &&
+		s.snapshot.configuration.RoutesAdvertised == routesAdvertised &&
+		slices.Equal(s.snapshot.configuration.Routes, effectiveRoutes) {
 		s.access.Unlock()
+		s.client.access.Unlock()
+		return nil
+	}
+	addrChanged := s.snapshot == nil ||
+		!slices.Equal(s.snapshot.assigned, assigned) ||
+		!slices.Equal(s.snapshot.configuration.Address, localAddresses)
+	if addrChanged {
+		s.generation++
+		s.ready = false
+		s.snapshot = &clientAddressSnapshot{generation: s.generation}
+		s.client.notifyStateLocked()
+	}
+	newConfig := Configuration{
+		Address:          slices.Clone(localAddresses),
+		Routes:           slices.Clone(effectiveRoutes),
+		RoutesAdvertised: routesAdvertised,
+	}
+	s.access.Unlock()
+	s.client.access.Unlock()
+
+	if s.ctx.Err() != nil {
+		if isInitial {
+			s.access.Lock()
+			s.phase = negotiationFailed
+			s.access.Unlock()
+			s.stopNegotiationTimer()
+		}
 		return context.Cause(s.ctx)
 	}
-	for i := range s.requested {
-		req := &s.requested[i]
-		if _, matched := seenInCapsule[req.requestID]; matched {
-			req.confirmed = true
-			continue
-		}
-		if req.confirmed && !presentHosts[req.localPrefix.Addr()] {
-			addr := req.localPrefix.Addr()
+	err := s.client.handler.UpdateConfiguration(newConfig)
+	if err != nil {
+		if isInitial {
+			s.access.Lock()
+			s.phase = negotiationFailed
 			s.access.Unlock()
-			return fail(E.New("server withdrew confirmed address ", addr))
+			s.stopNegotiationTimer()
+		}
+		return E.Cause(err, "update configuration")
+	}
+
+	if needSendAdv {
+		if err = s.writeCapsule(newRouteCapsule(desiredAdv)); err != nil {
+			if isInitial {
+				s.access.Lock()
+				s.phase = negotiationFailed
+				s.access.Unlock()
+				s.stopNegotiationTimer()
+			}
+			return err
 		}
 	}
-	allConfirmed := true
-	for _, req := range s.requested {
-		if !req.confirmed {
-			allConfirmed = false
-			break
+
+	s.client.access.Lock()
+	active := s.client.current == s && !s.client.closed && !s.client.suspended && !s.client.restarting && s.ctx.Err() == nil && s.client.ctx.Err() == nil
+	if active {
+		s.access.Lock()
+		if needSendAdv {
+			s.routesEverSent = true
+			s.advertisedRoutes = slices.Clone(desiredAdv)
 		}
-	}
-	if !allConfirmed {
+		s.generation++
+		s.snapshot = &clientAddressSnapshot{
+			configuration: newConfig,
+			assigned:      slices.Clone(assigned),
+			advertised:    slices.Clone(s.advertisedRoutes),
+			activeIPv4:    activeIPv4,
+			activeIPv6:    activeIPv6,
+			generation:    s.generation,
+		}
+		s.phase = negotiationLive
+		s.ready = true
+		s.established = true
+		if !isInitial {
+			s.recentRejection = false
+		}
 		s.access.Unlock()
-		return nil
+		s.client.everReady = true
+		s.client.lastError = nil
+		s.client.notifyStateLocked()
 	}
-	if s.allConfirmed {
-		s.access.Unlock()
-		return nil
-	}
-	s.allConfirmed = true
-	s.negotiationDone = true
-	timer := s.negotiationTimer
-	s.negotiationTimer = nil
-	s.configuration.Address = slices.Clone(s.client.staticAddresses)
-	configuration := s.configuration
-	sendRoutes := !s.routesSent && len(s.client.advertiseRoutes) > 0
-	s.routesSent = true
-	s.access.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
-	if err := s.updateConfiguration(configuration); err != nil {
-		return err
-	}
-	if sendRoutes {
-		routes := filterRoutesForFamilies(s.client.advertiseRoutes, s.allowIPv4, s.allowIPv6)
-		if len(routes) > 0 {
-			return s.writeCapsule(newRouteCapsule(routes))
-		}
+	s.client.access.Unlock()
+
+	if isInitial {
+		s.stopNegotiationTimer()
 	}
 	return nil
 }
@@ -726,7 +1276,7 @@ func (s *clientSession) handleAddressAssign(addresses []AssignedAddress) error {
 	if s.pureStatic {
 		return nil
 	}
-	if s.requestedStatic {
+	if s.requestMode {
 		return s.handleRequestedAddressAssign(addresses)
 	}
 	var assigned []netip.Prefix
@@ -734,26 +1284,42 @@ func (s *clientSession) handleAddressAssign(addresses []AssignedAddress) error {
 		if address.RequestID != 0 && address.Prefix.Addr().IsUnspecified() && address.Prefix.IsSingleIP() {
 			continue
 		}
-		localAddress := address.Prefix.Addr()
-		if !address.Prefix.IsSingleIP() {
-			localAddress = localAddress.Next()
-		}
-		assigned = append(assigned, netip.PrefixFrom(localAddress, address.Prefix.Bits()))
+		assigned = append(assigned, convertDynamicPrefix(address.Prefix))
 	}
+	return s.setAddresses(assigned)
+}
+
+func (s *clientSession) setAddresses(addresses []netip.Prefix) error {
 	s.access.Lock()
-	if slices.Equal(s.configuration.Address, assigned) {
+	if slices.Equal(s.configuration.Address, addresses) {
 		s.access.Unlock()
 		return nil
 	}
-	s.configuration.Address = assigned
+	s.configuration.Address = addresses
 	configuration := s.configuration
 	s.access.Unlock()
 	return s.updateConfiguration(configuration)
 }
 
 func (s *clientSession) handleRouteAdvertisement(routes []AddressRange) error {
-	if s.requestedStatic {
-		routes = filterRoutesForFamilies(routes, s.allowIPv4, s.allowIPv6)
+	if s.requestMode {
+		filtered := filterRoutesForFamilies(routes, s.allowIPv4, s.allowIPv6)
+		s.controlAccess.Lock()
+		defer s.controlAccess.Unlock()
+		s.access.Lock()
+		if s.routesAdvertised && slices.Equal(s.pendingRoutes, filtered) {
+			s.access.Unlock()
+			return nil
+		}
+		s.pendingRoutes = slices.Clone(filtered)
+		s.routesAdvertised = true
+		if s.phase != negotiationLive || s.snapshot == nil || len(s.snapshot.assigned) == 0 {
+			s.access.Unlock()
+			return nil
+		}
+		assigned := slices.Clone(s.snapshot.assigned)
+		s.access.Unlock()
+		return s.applyRequestedSnapshotLocked(assigned, false)
 	}
 	s.access.Lock()
 	if s.configuration.RoutesAdvertised && slices.Equal(s.configuration.Routes, routes) {
@@ -803,7 +1369,7 @@ func (s *clientSession) updateConfiguration(configuration Configuration) error {
 }
 
 func (s *clientSession) handleAddressRequest(addresses []AssignedAddress) error {
-	if s.pureStatic {
+	if s.client != nil && s.client.mode.isWARP() {
 		return nil
 	}
 	rejections := make([]AssignedAddress, 0, len(addresses))
@@ -819,24 +1385,48 @@ func (s *clientSession) handlePacket(buffer *buf.Buffer) {
 		buffer.Release()
 		return
 	}
+	if s.requestMode {
+		s.access.Lock()
+		snap := s.snapshot
+		ready := s.ready
+		s.access.Unlock()
+		if !ready || snap == nil || s.ctx.Err() != nil {
+			buffer.Release()
+			return
+		}
+		if !snap.allowsFamily(destination) {
+			buffer.Release()
+			return
+		}
+		if !snap.allowsPacketAddress(destination) {
+			inet4Address, inet6Address := firstAddresses(snap.configuration.Address)
+			reply, built := buildICMPError(buffer.Bytes(), tun.ICMPErrorNoRoute, inet4Address, inet6Address, 0, transportHTTP.CapsuleHeadroom)
+			buffer.Release()
+			if built {
+				_ = s.writePackets([]*buf.Buffer{reply})
+			}
+			return
+		}
+		s.access.Lock()
+		stillCurrent := s.ready && s.snapshot != nil && s.snapshot.generation == snap.generation && s.ctx.Err() == nil
+		if stillCurrent {
+			s.recentRejection = false
+		}
+		s.access.Unlock()
+		if !stillCurrent {
+			buffer.Release()
+			return
+		}
+		err := s.client.handler.WaitWriteInboundBuffers([]*buf.Buffer{buffer})
+		if err != nil {
+			s.client.logger.Debug(E.Cause(err, "write packet to device"))
+		}
+		return
+	}
 	s.access.Lock()
 	configuration := s.configuration
-	ready := s.ready
 	s.access.Unlock()
-	if s.requestedStatic && (!ready || s.ctx.Err() != nil) {
-		buffer.Release()
-		return
-	}
-	if s.requestedStatic && !s.allowsFamily(destination) {
-		buffer.Release()
-		return
-	}
-	var destinationAllowed bool
-	if s.requestedStatic {
-		destinationAllowed = s.matchesRequestedAddress(destination) || rangesContain(s.client.advertiseRoutes, destination)
-	} else {
-		destinationAllowed = prefixesContain(configuration.Address, destination) || (!s.disableControlCapsules && rangesContain(s.client.advertiseRoutes, destination))
-	}
+	destinationAllowed := prefixesContain(configuration.Address, destination) || (!s.disableControlCapsules && rangesContain(s.client.advertiseRoutes, destination))
 	if !destinationAllowed {
 		inet4Address, inet6Address := firstAddresses(configuration.Address)
 		reply, built := buildICMPError(buffer.Bytes(), tun.ICMPErrorNoRoute, inet4Address, inet6Address, 0, transportHTTP.CapsuleHeadroom)
@@ -853,9 +1443,23 @@ func (s *clientSession) handlePacket(buffer *buf.Buffer) {
 }
 
 func (s *clientSession) handlePacketTooBig(buffer *buf.Buffer, mtu int) {
-	s.access.Lock()
-	inet4Address, inet6Address := firstAddresses(s.configuration.Address)
-	s.access.Unlock()
+	var inet4Address, inet6Address netip.Addr
+	if s.requestMode {
+		source, destination, _, valid := packetAddresses(buffer.Bytes())
+		s.access.Lock()
+		snap := s.snapshot
+		ready := s.ready
+		s.access.Unlock()
+		if !valid || !ready || snap == nil || s.ctx.Err() != nil || !snap.allowsFamily(source) || !snap.allowsFamily(destination) || !snap.allowsPacketAddress(source) {
+			buffer.Release()
+			return
+		}
+		inet4Address, inet6Address = firstAddresses(snap.configuration.Address)
+	} else {
+		s.access.Lock()
+		inet4Address, inet6Address = firstAddresses(s.configuration.Address)
+		s.access.Unlock()
+	}
 	reply, built := buildICMPError(buffer.Bytes(), tun.ICMPErrorPacketTooBig, inet4Address, inet6Address, mtu, s.client.handler.FrontHeadroom())
 	buffer.Release()
 	if !built {

@@ -198,8 +198,10 @@ func TestWARPHTTP2NormalConnectNoALPNAndHeaders(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
 	dialCtx, cancelDial := context.WithTimeout(t.Context(), 5*time.Second)
-	stream, err := client.OpenTunnel(dialCtx, "cf-connect-ip", "/")
+	stream, err := client.OpenTunnel(dialCtx, warpReq)
 	cancelDial()
 	require.NoError(t, err)
 
@@ -268,7 +270,9 @@ func TestWARPHTTP2Non200AndAuthAlertDiagnosis(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	_, err = client.OpenTunnel(t.Context(), "cf-connect-ip", "/")
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
+	_, err = client.OpenTunnel(t.Context(), warpReq)
 	require.ErrorContains(t, err, "403")
 	require.NotContains(t, err.Error(), "WARP authentication rejected")
 
@@ -347,9 +351,11 @@ func TestWARPHTTP2RejectsHTTP11ALPNWithoutPreface(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
+	warpReq, err := NewClientTunnelRequest("cf-connect-ip", "/", "plain")
+	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = client.OpenTunnel(ctx, "cf-connect-ip", "/")
+	_, err = client.OpenTunnel(ctx, warpReq)
 	require.ErrorContains(t, err, "http/1.1")
 
 	select {
@@ -360,10 +366,10 @@ func TestWARPHTTP2RejectsHTTP11ALPNWithoutPreface(t *testing.T) {
 	}
 }
 
-func TestAuthorityWithDefaultPort(t *testing.T) {
-	require.Equal(t, "cloudflareaccess.com:443", authorityWithDefaultPort("cloudflareaccess.com", "443"))
-	require.Equal(t, "cloudflareaccess.com:8443", authorityWithDefaultPort("cloudflareaccess.com:8443", "443"))
-	require.Equal(t, "[2606:4700::1]:443", authorityWithDefaultPort("2606:4700::1", "443"))
-	require.Equal(t, "[2606:4700::1]:443", authorityWithDefaultPort("[2606:4700::1]", "443"))
-	require.Equal(t, "[2606:4700::1]:8443", authorityWithDefaultPort("[2606:4700::1]:8443", "443"))
+func TestParseAuthorityWithDefaultPort(t *testing.T) {
+	require.Equal(t, "cloudflareaccess.com:443", parseAuthority("cloudflareaccess.com", 443).String())
+	require.Equal(t, "cloudflareaccess.com:8443", parseAuthority("cloudflareaccess.com:8443", 443).String())
+	require.Equal(t, "[2606:4700::1]:443", parseAuthority("2606:4700::1", 443).String())
+	require.Equal(t, "[2606:4700::1]:443", parseAuthority("[2606:4700::1]", 443).String())
+	require.Equal(t, "[2606:4700::1]:8443", parseAuthority("[2606:4700::1]:8443", 443).String())
 }

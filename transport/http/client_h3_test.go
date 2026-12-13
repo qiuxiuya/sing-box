@@ -61,6 +61,75 @@ func TestHTTP3DatagramSessionErrorClassification(t *testing.T) {
 	require.NotErrorIs(t, stream.wrapError(io.ErrUnexpectedEOF), ErrHTTP3Unavailable)
 }
 
+func TestHTTP3CongestionNoneBypassPolicy(t *testing.T) {
+	certificateServer := httptest.NewTLSServer(nil)
+	tlsConfig := certificateServer.TLS.Clone()
+	certificateServer.Close()
+	tlsConfig.NextProtos = []string{http3.NextProtoH3}
+
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { socket.Close() })
+
+	listener, err := quic.ListenEarly(socket, tlsConfig, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	server := &http3.Server{
+		EnableDatagrams: true,
+		Handler: stdHTTP.HandlerFunc(func(writer stdHTTP.ResponseWriter, request *stdHTTP.Request) {
+			writer.WriteHeader(stdHTTP.StatusOK)
+			writer.(stdHTTP.Flusher).Flush()
+			<-request.Context().Done()
+		}),
+	}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		_ = server.ServeListener(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		<-serverDone
+	})
+
+	address := M.SocksaddrFromNet(socket.LocalAddr())
+	for _, tc := range []struct {
+		name       string
+		protocol   string
+		congestion option.H3CongestionControl
+		wantBypass bool
+	}{
+		{"connect_ip_none", "connect-ip", option.H3CongestionNone, true},
+		{"custom_protocol_none", "example-ip", option.H3CongestionNone, true},
+		{"connect_udp_none", connectUDPProtocol, option.H3CongestionNone, false},
+		{"custom_protocol_cubic", "example-ip", option.H3CongestionCubic, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), N.SystemDialer,
+				option.ServerOptions{Server: address.AddrString(), ServerPort: address.Port},
+				option.OutboundTLSOptions{Enabled: true, Insecure: true}, nil,
+				ClientOptions{
+					Version:                3,
+					DisableVersionFallback: true,
+					H3CongestionControl:    tc.congestion,
+				})
+			require.NoError(t, err)
+			t.Cleanup(func() { client.Close() })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := client.OpenTunnel(ctx, mustTestTunnelRequest(t, tc.protocol, "/"))
+			require.NoError(t, err)
+			defer stream.Close()
+
+			h3Stream, ok := stream.(*http3RequestDatagramStream)
+			require.True(t, ok)
+			require.Equal(t, tc.wantBypass, h3Stream.bypassIPCongestion)
+		})
+	}
+}
+
 func TestHTTP3TunnelFailureFallback(t *testing.T) {
 	for _, testCase := range []struct {
 		mode      string
@@ -130,7 +199,7 @@ func TestHTTP3TunnelFailureFallback(t *testing.T) {
 			client.http1Dialer = tcp
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			stream, err := client.OpenTunnel(ctx, "connect-ip", "/")
+			stream, err := client.OpenTunnel(ctx, mustTestTunnelRequest(t, "connect-ip", "/"))
 			if mode == "authentication" || mode == "certificate" {
 				require.Error(t, err)
 				require.NotErrorIs(t, err, ErrHTTP3Unavailable)
@@ -155,12 +224,54 @@ func TestHTTP3TunnelFailureFallback(t *testing.T) {
 				_, err = stream.(DatagramStream).ReceiveDatagram(ctx)
 				require.ErrorIs(t, err, ErrHTTP3Unavailable)
 				client.ReportTunnelError(err)
-				nextStream, err := client.OpenTunnel(ctx, "connect-ip", "/")
+				nextStream, err := client.OpenTunnel(ctx, mustTestTunnelRequest(t, "connect-ip", "/"))
 				require.NoError(t, err)
 				nextStream.Close()
 			}
 			require.Equal(t, 1, tcp.calls)
 		})
+	}
+}
+
+type deadlineCaptureDialer struct {
+	N.Dialer
+	deadlineCh chan time.Time
+}
+
+func (d *deadlineCaptureDialer) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		d.deadlineCh <- dl
+	}
+	return nil, errors.New("dial sentinel")
+}
+
+func TestHTTP3DialConnUsesSingleAttemptBudget(t *testing.T) {
+	capture := &deadlineCaptureDialer{deadlineCh: make(chan time.Time, 1)}
+	client, err := NewClientWithTLS(t.Context(), log.NewNOPFactory().Logger(), capture,
+		option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+		option.OutboundTLSOptions{Enabled: true, Insecure: true}, nil,
+		ClientOptions{Version: 3})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	client.http2 = nil
+	client.http1Dialer = &fallbackTestDialer{}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	conn, err := client.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("example.com:443"))
+	require.NoError(t, err)
+	conn.Close()
+
+	select {
+	case gotDeadline := <-capture.deadlineCh:
+		budget := gotDeadline.Sub(start)
+		// Outer http3AttemptContext allocates min(5s, remaining/2) ≈ 4s.
+		// dialConn must not halve it a second time down to ~2s.
+		require.Greater(t, budget, 3*time.Second)
+		require.Less(t, budget, 5*time.Second)
+	default:
+		t.Fatal("expected HTTP/3 dialer to receive a deadline")
 	}
 }
 
@@ -221,11 +332,10 @@ func TestHTTP3FastOpenCapsuleRejectionDuringWrite(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	stream, err := client.http3.OpenTunnel(ctx, tunnelRequest{
-		protocol:    connectUDPProtocol,
-		url:         &url.URL{Path: "/.well-known/masque/udp/127.0.0.1/53/"},
-		destination: M.ParseSocksaddr("127.0.0.1:53"),
-		fastOpen:    true,
+	stream, err := client.http3.OpenTunnel(ctx, &ClientTunnelRequest{
+		protocol: connectUDPProtocol,
+		url:      &url.URL{Path: "/.well-known/masque/udp/127.0.0.1/53/"},
+		fastOpen: true,
 	})
 	require.NoError(t, err)
 	h3Stream := stream.(*http3RequestDatagramStream)

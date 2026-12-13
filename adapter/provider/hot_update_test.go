@@ -365,3 +365,58 @@ func TestProviderCrossKindReplacementFailurePreservesOldNode(t *testing.T) {
 	require.Len(t, p.Outbounds(), 1)
 	require.Same(t, newEP, p.Outbounds()[0])
 }
+
+func TestDynamicProviderRejectsInlineIKEv2ServerCertificateProvider(t *testing.T) {
+	ctx := service.ContextWithPtr(t.Context(), urltest.NewHistoryStorage())
+	factory := log.NewNOPFactory()
+	logger := factory.Logger()
+	outRegistry, epRegistry := outbound.NewRegistry(), endpoint.NewRegistry()
+	endpoint.Register[option.IKEv2ServerEndpointOptions](epRegistry, "ikev2-server", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ option.IKEv2ServerEndpointOptions) (adapter.Endpoint, error) {
+		return &testEndpointNode{testNode: &testNode{Adapter: outbound.NewAdapter("ikev2-server", tag, []string{"tcp"}, nil)}}, nil
+	})
+	epMgr := endpoint.NewManager(epRegistry)
+	outMgr := outbound.NewManager(outRegistry, epMgr, "")
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, scope.Start("endpoint", epMgr, stage))
+		require.NoError(t, scope.Start("outbound", outMgr, stage))
+	}
+
+	inlineCertEP := option.Endpoint{
+		Type: "ikev2-server",
+		Tag:  "srv",
+		Options: &option.IKEv2ServerEndpointOptions{
+			CertificateProvider: &option.CertificateProviderOptions{Type: "acme"},
+		},
+	}
+	sharedCertEP := option.Endpoint{
+		Type: "ikev2-server",
+		Tag:  "srv",
+		Options: &option.IKEv2ServerEndpointOptions{
+			CertificateProvider: &option.CertificateProviderOptions{Tag: "shared-cert"},
+		},
+	}
+
+	dynamicProvider := provider.NewAdapter(ctx, nil, outMgr, epMgr, factory, logger, "dyn", "remote", option.ProviderHealthCheckOptions{})
+	require.NoError(t, dynamicProvider.Start())
+	t.Cleanup(func() { require.NoError(t, dynamicProvider.Close()) })
+	require.ErrorContains(t, dynamicProvider.UpdateNodes(nil, []option.Endpoint{inlineCertEP}), "inline certificate_provider is not supported")
+	_, found := epMgr.Get("dyn/srv")
+	require.False(t, found)
+
+	require.NoError(t, dynamicProvider.UpdateNodes(nil, []option.Endpoint{sharedCertEP}))
+	sharedNode, found := epMgr.Get("dyn/srv")
+	require.True(t, found)
+	require.ErrorContains(t, dynamicProvider.UpdateNodes(nil, []option.Endpoint{inlineCertEP}), "inline certificate_provider is not supported")
+	retained, found := epMgr.Get("dyn/srv")
+	require.True(t, found)
+	require.Same(t, sharedNode, retained)
+
+	inlineProvider := provider.NewAdapter(ctx, nil, outMgr, epMgr, factory, logger, "static", "inline", option.ProviderHealthCheckOptions{})
+	require.NoError(t, inlineProvider.Start())
+	t.Cleanup(func() { require.NoError(t, inlineProvider.Close()) })
+	require.NoError(t, inlineProvider.UpdateNodes(nil, []option.Endpoint{inlineCertEP}))
+	_, found = epMgr.Get("static/srv")
+	require.True(t, found)
+}

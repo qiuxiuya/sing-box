@@ -62,17 +62,21 @@ type _MASQUEClientEndpointOptions struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 	OutboundTLSOptionsContainer
-	Path                   string                           `json:"path,omitempty"`
-	Headers                badoption.HTTPHeader             `json:"headers,omitempty"`
-	Version                int                              `json:"version,omitempty" enum:"0,1,2,3"`
-	DisableVersionFallback bool                             `json:"disable_version_fallback,omitempty"`
-	Address                badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	AdvertiseRoutes        []netip.Prefix                   `json:"advertise_routes,omitempty"`
-	Warp                   *MASQUEWarpOptions               `json:"warp,omitempty"`
-	UDPTimeout             badoption.Duration               `json:"udp_timeout,omitempty"`
-	OnDemand               bool                             `json:"on_demand,omitempty"`
-	HTTP2Options           HTTP2Options                     `json:"-"`
-	HTTP3Options           QUICOptions                      `json:"-"`
+	Protocol                string                           `json:"protocol,omitempty"`
+	Path                    string                           `json:"path,omitempty"`
+	Headers                 badoption.HTTPHeader             `json:"headers,omitempty"`
+	Version                 int                              `json:"version,omitempty" enum:"0,1,2,3"`
+	DisableVersionFallback  bool                             `json:"disable_version_fallback,omitempty"`
+	HTTP2ConnectMode        string                           `json:"http2_connect_mode,omitempty" enum:"extended,plain"`
+	CapsuleIncludeContextID *bool                            `json:"capsule_include_context_id,omitempty"`
+	Address                 badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	AddressMode             string                           `json:"address_mode,omitempty" enum:"static,request"`
+	AdvertiseRoutes         []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	Warp                    *MASQUEWarpOptions               `json:"warp,omitempty"`
+	UDPTimeout              badoption.Duration               `json:"udp_timeout,omitempty"`
+	OnDemand                bool                             `json:"on_demand,omitempty"`
+	HTTP2Options            HTTP2Options                     `json:"-"`
+	HTTP3Options            QUICOptions                      `json:"-"`
 }
 
 type MASQUEClientEndpointOptions _MASQUEClientEndpointOptions
@@ -100,12 +104,21 @@ func (o *MASQUEClientEndpointOptions) Validate() error {
 		return err
 	}
 	warpEnabled := o.Warp != nil && o.Warp.Enabled
+	switch o.AddressMode {
+	case "", "static", "request":
+	default:
+		return E.New("unknown address_mode: ", o.AddressMode)
+	}
+	if o.AddressMode != "" && len(o.Address) == 0 {
+		return E.New("address_mode requires address")
+	}
+	requestAddressMode := !warpEnabled && o.AddressMode == "request"
 	var hasStaticV4, hasStaticV6 bool
 	for _, prefix := range o.Address {
 		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
 			return E.New("invalid address: ", prefix)
 		}
-		if !warpEnabled {
+		if requestAddressMode {
 			if prefix.Addr().Is4In6() {
 				return E.New("invalid address: ", prefix)
 			}
@@ -132,6 +145,18 @@ func (o *MASQUEClientEndpointOptions) Validate() error {
 		}
 		if o.Username != "" || o.Password != "" {
 			return E.New("warp does not support username or password")
+		}
+		if o.Protocol != "" {
+			return E.New("warp does not support protocol")
+		}
+		if o.HTTP2ConnectMode != "" {
+			return E.New("warp does not support http2_connect_mode")
+		}
+		if o.CapsuleIncludeContextID != nil {
+			return E.New("warp does not support capsule_include_context_id")
+		}
+		if o.AddressMode != "" {
+			return E.New("warp does not support address_mode")
 		}
 		if version == 2 && len(o.AdvertiseRoutes) > 0 {
 			return E.New("warp HTTP/2 does not support advertise_routes")
@@ -243,6 +268,10 @@ func describeMASQUEWarp(node *schema.Node) {
 			"address", nonEmptyListableString,
 			"username", &schema.Node{Const: ""},
 			"password", &schema.Node{Const: ""},
+			"protocol", &schema.Node{Const: ""},
+			"http2_connect_mode", &schema.Node{Const: ""},
+			"capsule_include_context_id", &schema.Node{Type: "null"},
+			"address_mode", &schema.Node{Const: ""},
 			"warp", &schema.Node{
 				Properties: nodeMap("private_key", nonBlankString),
 				Required:   []string{"private_key"},
@@ -375,10 +404,22 @@ func describeMASQUEWarp(node *schema.Node) {
 		},
 	}
 
-	node.AllOf = append(node.AllOf, &schema.Node{
-		If:   warpEnabledIf,
-		Then: warpThen,
-	})
+	node.AllOf = append(node.AllOf,
+		&schema.Node{
+			If:   warpEnabledIf,
+			Then: warpThen,
+		},
+		&schema.Node{
+			If: &schema.Node{
+				Properties: nodeMap("address_mode", nonBlankString),
+				Required:   []string{"address_mode"},
+			},
+			Then: &schema.Node{
+				Required:   []string{"address"},
+				Properties: nodeMap("address", nonEmptyListableString),
+			},
+		},
+	)
 }
 
 type _MASQUEServerUser struct {

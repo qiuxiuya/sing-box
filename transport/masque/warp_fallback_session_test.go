@@ -366,7 +366,7 @@ func TestWARPFallbackSessionLifecycleH3ToH2AndRecovery(t *testing.T) {
 		Logger:          recLog,
 		HTTPClient:      httpClient,
 		Mode:            ModeWARPHTTP3,
-		StaticAddresses: []netip.Prefix{staticV4, staticV6},
+		Address:         []netip.Prefix{staticV4, staticV6},
 		AdvertiseRoutes: []netip.Prefix{advPrefix},
 		Handler:         &testClientHandler{inboundCh: inboundCh},
 	})

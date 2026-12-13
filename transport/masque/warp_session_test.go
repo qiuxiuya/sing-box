@@ -140,6 +140,12 @@ func TestWARPHTTP2RawDatagramCapsulesBidirectionalAndSkipUnknown(t *testing.T) {
 				ctrlCap := newCapsule(capsuleTypeRouteAdvertisement, []byte{0xff, 0x01, 0x02})
 				wire = append(wire, ctrlCap.Bytes()...)
 				ctrlCap.Release()
+				addrAssignCap := newCapsule(capsuleTypeAddressAssign, []byte{0xff, 0xee, 0xdd})
+				wire = append(wire, addrAssignCap.Bytes()...)
+				addrAssignCap.Release()
+				addrReqCap := newCapsule(capsuleTypeAddressRequest, []byte{0xaa, 0xbb})
+				wire = append(wire, addrReqCap.Bytes()...)
+				addrReqCap.Release()
 				wire = append(wire, encodeRawDatagramCapsule(inV4)...)
 				wire = append(wire, encodeRawDatagramCapsule(inV6)...)
 				// Fragment across multiple DATA frames to test streaming reassembly.
@@ -202,7 +208,7 @@ func TestWARPHTTP2RawDatagramCapsulesBidirectionalAndSkipUnknown(t *testing.T) {
 		Logger:          logger.NOP(),
 		HTTPClient:      httpClient,
 		Mode:            ModeWARPHTTP2,
-		StaticAddresses: []netip.Prefix{staticV4, staticV6},
+		Address:         []netip.Prefix{staticV4, staticV6},
 		Handler: &testClientHandler{
 			inboundCh: inboundCh,
 		},
@@ -257,7 +263,7 @@ func TestWARPHTTP2RawCapsuleOversizedAndTruncatedErrors(t *testing.T) {
 		io.Writer
 		io.Closer
 	}{pr, io.Discard, pr}, &clientSession{}, func() int { return 0 }, sessionOptions{
-		rawDatagramCapsules:    true,
+		omitCapsuleContextID:   true,
 		disableControlCapsules: true,
 	})
 	require.ErrorContains(t, s.loopCapsule(), "capsule too large")
@@ -273,7 +279,7 @@ func TestWARPHTTP2RawCapsuleOversizedAndTruncatedErrors(t *testing.T) {
 		io.Writer
 		io.Closer
 	}{pr2, io.Discard, pr2}, &clientSession{}, func() int { return 0 }, sessionOptions{
-		rawDatagramCapsules:    true,
+		omitCapsuleContextID:   true,
 		disableControlCapsules: true,
 	})
 	require.ErrorIs(t, s2.loopCapsule(), io.ErrUnexpectedEOF)
