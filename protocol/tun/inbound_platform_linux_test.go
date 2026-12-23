@@ -13,7 +13,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
+	tun "github.com/sagernet/sing-tun"
 )
 
 type routeBypassTestPlatform struct {
@@ -79,6 +79,7 @@ func TestPlatformVPNRouteBypassWithoutAddressSets(t *testing.T) {
 				usePlatformInterface:    true,
 				enableAutoRedirect:      autoRedirect,
 				usePlatformAutoRedirect: autoRedirect,
+				ipv6DetectDisabled:      true,
 			}
 			if err := inbound.Start(adapter.StartStateStart, scope); !errors.Is(err, stop) {
 				t.Fatalf("start: %v", err)
