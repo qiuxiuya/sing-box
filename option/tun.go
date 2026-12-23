@@ -18,6 +18,7 @@ type TunInboundOptions struct {
 	Address                       badoption.Listable[netip.Prefix] `json:"address,omitempty" examples:"172.19.0.1/30,fdfe:dcba:9876::1/126"`
 	DNSMode                       string                           `json:"dns_mode,omitempty" enum:"disabled,native,hijack"`
 	DNSAddress                    badoption.Listable[netip.Addr]   `json:"dns_address,omitempty"`
+	DisableIPv6AutoDetect         bool                             `json:"disable_ipv6_auto_detect,omitempty"`
 	AutoRoute                     bool                             `json:"auto_route,omitempty"`
 	IPRoute2TableIndex            int                              `json:"iproute2_table_index,omitempty"`
 	IPRoute2RuleIndex             int                              `json:"iproute2_rule_index,omitempty"`

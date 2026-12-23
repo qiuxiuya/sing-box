@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -16,7 +17,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -58,6 +59,16 @@ type Inbound struct {
 	routeExcludeRuleSet    []adapter.RuleSet
 	routeAddressSet        []*netipx.IPSet
 	routeExcludeAddressSet []*netipx.IPSet
+	runtimeAccess          sync.Mutex
+	runtime                *tunRuntime
+	ipv6Config             ipv6TunConfig
+	ipv6Enabled            bool
+	ipv6DetectDisabled     bool
+	ipv6ReconcileAccess    sync.Mutex
+	ipv6MonitorAccess      sync.Mutex
+	ipv6UpdateCh           chan struct{}
+	ipv6UpdateStop         chan struct{}
+	ipv6UpdateDone         chan struct{}
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TunInboundOptions) (adapter.Inbound, error) {
@@ -247,6 +258,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		platformInterface:    platformInterface,
 		usePlatformInterface: usePlatformInterface,
 		platformOptions:      common.PtrValueOrDefault(options.Platform),
+		ipv6DetectDisabled:   options.DisableIPv6AutoDetect || ipv6DetectionSkippedByEnv(),
 	}
 	for _, routeAddressSet := range options.RouteAddressSet {
 		ruleSet, loaded := router.RuleSet(routeAddressSet)
@@ -374,24 +386,6 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				t.tunOptions.NetNs = manager.ResolvePath(t.tunOptions.NetNs)
 			}
 		}
-		var err error
-		if t.enableAutoRedirect {
-			t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
-				TunOptions:             &t.tunOptions,
-				Context:                t.ctx,
-				Handler:                (*autoRedirectHandler)(t),
-				Logger:                 t.logger,
-				NetworkMonitor:         t.networkManager.NetworkMonitor(),
-				InterfaceFinder:        t.networkManager.InterfaceFinder(),
-				TableName:              "sing-box",
-				DisableNFTables:        t.disableNFTables,
-				RouteAddressSet:        &t.routeAddressSet,
-				RouteExcludeAddressSet: &t.routeExcludeAddressSet,
-			})
-			if err != nil {
-				return E.Cause(err, "initialize auto-redirect")
-			}
-		}
 		if !t.usePlatformInterface {
 			for _, routeRuleSet := range t.routeRuleSet {
 				ipSets := routeRuleSet.ExtractIPSet()
@@ -400,7 +394,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 				routeRuleSet.IncRef()
 				t.routeAddressSet = append(t.routeAddressSet, ipSets...)
-				if t.autoRedirect != nil {
+				if t.enableAutoRedirect {
 					callback := routeRuleSet.RegisterCallback(t.updateRouteAddressSet)
 					scope.Add(func() error {
 						routeRuleSet.UnregisterCallback(callback)
@@ -415,7 +409,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 				routeExcludeRuleSet.IncRef()
 				t.routeExcludeAddressSet = append(t.routeExcludeAddressSet, ipSets...)
-				if t.autoRedirect != nil {
+				if t.enableAutoRedirect {
 					callback := routeExcludeRuleSet.RegisterCallback(t.updateRouteAddressSet)
 					scope.Add(func() error {
 						routeExcludeRuleSet.UnregisterCallback(callback)
@@ -424,10 +418,8 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
-		var tunInterface tun.Tun
-		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		tunOptions := t.tunOptions
-		if t.autoRedirect == nil {
+		if !t.enableAutoRedirect {
 			for _, ipSet := range t.routeAddressSet {
 				for _, prefix := range ipSet.Prefixes() {
 					if prefix.Addr().Is4() {
@@ -447,69 +439,44 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
+		t.prepareIPv6(&tunOptions)
+		t.tunOptions = tunOptions
+		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		monitor.Start("open interface")
-		if t.usePlatformInterface {
-			tunInterface, err = t.platformInterface.OpenInterface(&tunOptions, t.platformOptions)
-		} else {
-			tunInterface, err = tun.New(tunOptions)
-		}
+		runtime, err := t.openRuntime(tunOptions)
 		monitor.Finish()
-		t.tunOptions.Name = tunOptions.Name
-		if err != nil {
-			return E.Cause(err, "configure tun interface")
-		}
-		scope.Add(tunInterface.Close)
-		t.logger.Trace("creating stack")
-		t.tunIf = tunInterface
-		if t.platformInterface != nil {
-			err = t.platformInterface.ProcessPlatformOptions(t.platformOptions)
-			if err != nil {
-				return E.Cause(err, "process platform options")
-			}
-		}
-		var includeAllNetworks bool
-		if t.platformInterface != nil && t.platformInterface.UnderNetworkExtension() {
-			includeAllNetworks = t.platformInterface.NetworkExtensionIncludeAllNetworks()
-		}
-		tunStack, err := tun.NewStack(t.stack, tun.StackOptions{
-			Context:                t.ctx,
-			Tun:                    tunInterface,
-			TunOptions:             t.tunOptions,
-			UDPTimeout:             t.udpTimeout,
-			ICMPTimeout:            C.ICMPTimeout,
-			UDPMapping:             t.udpMapping,
-			UDPFiltering:           t.udpFiltering,
-			UDPNATMax:              t.udpNATMax,
-			Handler:                t,
-			Logger:                 t.logger,
-			ForwarderBindInterface: C.IsDarwin,
-			InterfaceFinder:        t.networkManager.InterfaceFinder(),
-			IncludeAllNetworks:     includeAllNetworks,
-		})
 		if err != nil {
 			return err
 		}
-		scope.Add(tunStack.Close)
-		t.tunStack = tunStack
+		t.setRuntimeLocked(runtime)
+		scope.Add(t.closeRuntime)
+		t.logger.Trace("creating stack")
 		t.logger.Info("started at ", t.tunOptions.Name)
 	case adapter.StartStatePostStart:
+		t.runtimeAccess.Lock()
+		tunStack := t.tunStack
+		tunIf := t.tunIf
+		autoRedirect := t.autoRedirect
+		t.runtimeAccess.Unlock()
+		if tunStack == nil || tunIf == nil {
+			return E.New("tun runtime is not initialized")
+		}
 		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		monitor.Start("starting tun stack")
-		err := t.tunStack.Start()
+		err := tunStack.Start()
 		monitor.Finish()
 		if err != nil {
 			return E.Cause(err, "starting tun stack")
 		}
 		monitor.Start("starting tun interface")
-		err = t.tunIf.Start()
+		err = tunIf.Start()
 		monitor.Finish()
 		if err != nil {
 			return E.Cause(err, "starting TUN interface")
 		}
-		if t.autoRedirect != nil {
-			scope.Add(t.autoRedirect.Close)
+		if autoRedirect != nil {
 			monitor.Start("initialize auto-redirect")
-			err = t.autoRedirect.Start()
+			err = autoRedirect.Start()
 			monitor.Finish()
 			if err != nil {
 				return E.Cause(err, "auto-redirect")
@@ -517,6 +484,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		t.routeAddressSet = nil
 		t.routeExcludeAddressSet = nil
+		t.startIPv6Monitor(scope)
 	}
 	return nil
 }
@@ -524,20 +492,30 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 	t.routeAddressSet = common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
 	t.routeExcludeAddressSet = common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
-	t.autoRedirect.UpdateRouteAddressSet()
+	t.runtimeAccess.Lock()
+	autoRedirect := t.autoRedirect
+	t.runtimeAccess.Unlock()
+	if autoRedirect != nil {
+		autoRedirect.UpdateRouteAddressSet()
+	}
 	t.routeAddressSet = nil
 	t.routeExcludeAddressSet = nil
 }
 
 func (t *Inbound) InterfaceUpdated(ctx context.Context) {
+	t.runtimeAccess.Lock()
 	tunStack := t.tunStack
+	t.runtimeAccess.Unlock()
 	if tunStack != nil {
 		tunStack.ResetNetwork()
 	}
 }
 
 func (t *Inbound) FlushSystemDNSCache() {
-	linuxTUN, isLinuxTUN := t.tunIf.(tun.LinuxTUN)
+	t.runtimeAccess.Lock()
+	tunIf := t.tunIf
+	t.runtimeAccess.Unlock()
+	linuxTUN, isLinuxTUN := tunIf.(tun.LinuxTUN)
 	if !isLinuxTUN {
 		return
 	}
