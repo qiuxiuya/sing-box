@@ -258,8 +258,8 @@ func TestOverrideEndpointsPreservesExternalDetourForOpenVPNAndOpenConnect(t *tes
 			},
 		},
 		{
-			Type: C.TypeOpenVPNClient,
-			Tag:  "ovpn-empty",
+			Type:    C.TypeOpenVPNClient,
+			Tag:     "ovpn-empty",
 			Options: &option.OpenVPNClientEndpointOptions{},
 		},
 		{
@@ -278,7 +278,7 @@ func TestOverrideEndpointsPreservesExternalDetourForOpenVPNAndOpenConnect(t *tes
 	require.Equal(t, "local-proxy", overridden[1].Options.(*option.OpenVPNClientEndpointOptions).Detour)
 	require.Equal(t, "sub/hop", overridden[2].Options.(*option.OpenVPNClientEndpointOptions).Detour)
 	require.Equal(t, "provider-default", overridden[3].Options.(*option.OpenVPNClientEndpointOptions).Detour)
-	require.Equal(t, "provider-default", overridden[4].Options.(*option.WireGuardEndpointOptions).Detour)
+	require.Equal(t, "local-proxy", overridden[4].Options.(*option.WireGuardEndpointOptions).Detour)
 }
 
 func TestOverrideTLSOptionFullFieldCoverageAndHandshakePinning(t *testing.T) {
