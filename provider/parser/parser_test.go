@@ -146,6 +146,23 @@ func TestOverrideDialerOptionPreservesDomainResolver(t *testing.T) {
 	require.Equal(t, newResolver, got.DomainResolver)
 }
 
+func TestOverrideDialerOptionPreservesLocalDetour(t *testing.T) {
+	t.Parallel()
+	localDetour := option.OutboundReference{Tag: "local-proxy"}
+	base := option.DialerOptions{Detour: localDetour}
+	fallbackDetour := option.OutboundReference{Tag: "provider-default"}
+
+	got := overrideDialerOption(base, &option.OverrideDialerOptions{
+		Detour: &fallbackDetour,
+	}, []string{"hop"}, "sub")
+	require.Equal(t, localDetour, got.Detour)
+
+	got = overrideDialerOption(base, &option.OverrideDialerOptions{
+		Detour: &fallbackDetour,
+	}, nil, "sub")
+	require.Equal(t, localDetour, got.Detour)
+}
+
 func TestParseBoxSubscriptionMalformedInputDoesNotPanic(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

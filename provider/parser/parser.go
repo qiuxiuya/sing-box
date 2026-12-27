@@ -247,12 +247,6 @@ func overrideDialerOption(options option.DialerOptions, overrideDialerOptions *o
 			if providerTag != "" {
 				options.Detour.Tag = providerTag + "/" + options.Detour.Tag
 			}
-		} else if providerTag == "" || !common.Any(tags, func(tag string) bool {
-			return options.Detour.Tag == providerTag+"/"+tag
-		}) {
-			if len(options.Detour.Parameters) == 0 {
-				options.Detour = option.OutboundReference{}
-			}
 		}
 	}
 	var defaultOptions option.OverrideDialerOptions
